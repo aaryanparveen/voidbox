@@ -1,209 +1,131 @@
-const DB_NAME = 'vmrunner';
+import type { ImageDef } from '../vm/images';
+
+const DB_NAME = 'voidbox';
 const DB_VERSION = 1;
 
-interface StoreSchema {
-  snapshots: { key: string; vmId: string; data: Blob; createdAt: number };
-  sessions: { key: string; files: Record<string, string>; vmConfig: any; timestamp: number };
-  cache: { key: string; data: string; expiresAt: number };
-  preferences: { key: string; value: any };
+export interface SnapshotMeta {
+  id: string;
+  name: string;
+  image: ImageDef;
+  memoryMB: number;
+  network: boolean;
+  createdAt: number;
+  size: number;
 }
 
-let db: IDBDatabase | null = null;
+export interface WorkspaceRecord {
+  data: Blob;
+  bytes: number;
+  savedAt: number;
+}
 
-async function getDB(): Promise<IDBDatabase> {
-  if (db) return db;
+let dbPromise: Promise<IDBDatabase> | null = null;
 
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-
-    request.onupgradeneeded = () => {
-      const database = request.result;
-      if (!database.objectStoreNames.contains('snapshots')) {
-        database.createObjectStore('snapshots', { keyPath: 'key' });
-      }
-      if (!database.objectStoreNames.contains('sessions')) {
-        database.createObjectStore('sessions', { keyPath: 'key' });
-      }
-      if (!database.objectStoreNames.contains('cache')) {
-        database.createObjectStore('cache', { keyPath: 'key' });
-      }
-      if (!database.objectStoreNames.contains('preferences')) {
-        database.createObjectStore('preferences', { keyPath: 'key' });
+function db(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const d = req.result;
+      for (const name of ['snapshotMeta', 'snapshotData', 'workspace', 'prefs']) {
+        if (!d.objectStoreNames.contains(name)) d.createObjectStore(name);
       }
     };
-
-    request.onsuccess = () => {
-      db = request.result;
-      resolve(db);
-    };
-
-    request.onerror = () => reject(request.error);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
   });
+  indexedDB.deleteDatabase('vmrunner');
+  return dbPromise;
 }
 
-async function put<K extends keyof StoreSchema>(
-  store: K,
-  data: StoreSchema[K]
-): Promise<void> {
-  const database = await getDB();
+async function tx<T>(stores: string[], mode: IDBTransactionMode, fn: (t: IDBTransaction) => IDBRequest<T> | void): Promise<T> {
+  const d = await db();
   return new Promise((resolve, reject) => {
-    const tx = database.transaction(store, 'readwrite');
-    tx.objectStore(store).put(data);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-async function get<K extends keyof StoreSchema>(
-  store: K,
-  key: string
-): Promise<StoreSchema[K] | undefined> {
-  const database = await getDB();
-  return new Promise((resolve, reject) => {
-    const tx = database.transaction(store, 'readonly');
-    const request = tx.objectStore(store).get(key);
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-async function del(store: keyof StoreSchema, key: string): Promise<void> {
-  const database = await getDB();
-  return new Promise((resolve, reject) => {
-    const tx = database.transaction(store, 'readwrite');
-    tx.objectStore(store).delete(key);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-async function getAll<K extends keyof StoreSchema>(
-  store: K
-): Promise<StoreSchema[K][]> {
-  const database = await getDB();
-  return new Promise((resolve, reject) => {
-    const tx = database.transaction(store, 'readonly');
-    const request = tx.objectStore(store).getAll();
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    const t = d.transaction(stores, mode);
+    const req = fn(t);
+    t.oncomplete = () => resolve(req ? req.result : (undefined as T));
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error || new Error('Storage aborted'));
   });
 }
 
 export const storage = {
-  async saveSnapshot(vmId: string, state: ArrayBuffer) {
-    const blob = new Blob([state]);
-    await put('snapshots', {
-      key: vmId,
-      vmId,
-      data: blob,
-      createdAt: Date.now(),
+  async listSnapshots(): Promise<SnapshotMeta[]> {
+    const all = await tx<SnapshotMeta[]>(['snapshotMeta'], 'readonly', (t) => t.objectStore('snapshotMeta').getAll());
+    return all.sort((a, b) => b.createdAt - a.createdAt);
+  },
+
+  async saveSnapshot(meta: SnapshotMeta, state: ArrayBuffer | Blob): Promise<void> {
+    const blob = state instanceof Blob ? state : new Blob([state]);
+    await tx(['snapshotMeta', 'snapshotData'], 'readwrite', (t) => {
+      t.objectStore('snapshotMeta').put(meta, meta.id);
+      t.objectStore('snapshotData').put(blob, meta.id);
     });
   },
 
-  async loadSnapshot(vmId: string): Promise<ArrayBuffer | null> {
-    const entry = await get('snapshots', vmId);
-    if (!entry) return null;
-    return entry.data.arrayBuffer();
+  async loadSnapshot(id: string): Promise<ArrayBuffer | null> {
+    const blob = await tx<Blob | undefined>(['snapshotData'], 'readonly', (t) => t.objectStore('snapshotData').get(id));
+    return blob ? blob.arrayBuffer() : null;
   },
 
-  async deleteSnapshot(vmId: string) {
-    await del('snapshots', vmId);
+  async snapshotBlob(id: string): Promise<Blob | null> {
+    return (await tx<Blob | undefined>(['snapshotData'], 'readonly', (t) => t.objectStore('snapshotData').get(id))) || null;
   },
 
-  async saveSession(
-    vmId: string,
-    files: Record<string, string>,
-    vmConfig: any
-  ) {
-    await put('sessions', {
-      key: vmId,
-      files,
-      vmConfig,
-      timestamp: Date.now(),
+  async renameSnapshot(id: string, name: string): Promise<void> {
+    const meta = await tx<SnapshotMeta | undefined>(['snapshotMeta'], 'readonly', (t) => t.objectStore('snapshotMeta').get(id));
+    if (!meta) return;
+    meta.name = name;
+    await tx(['snapshotMeta'], 'readwrite', (t) => {
+      t.objectStore('snapshotMeta').put(meta, id);
     });
   },
 
-  async loadSession(vmId: string) {
-    return get('sessions', vmId);
-  },
-
-  async deleteSession(vmId: string) {
-    await del('sessions', vmId);
-  },
-
-  async listSessions() {
-    return getAll('sessions');
-  },
-
-  async cacheSet(key: string, data: string, ttlMs: number = 5 * 60 * 1000) {
-    await put('cache', {
-      key,
-      data,
-      expiresAt: Date.now() + ttlMs,
+  async deleteSnapshot(id: string): Promise<void> {
+    await tx(['snapshotMeta', 'snapshotData'], 'readwrite', (t) => {
+      t.objectStore('snapshotMeta').delete(id);
+      t.objectStore('snapshotData').delete(id);
     });
   },
 
-  async cacheGet(key: string): Promise<string | null> {
-    const entry = await get('cache', key);
-    if (!entry) return null;
-    if (Date.now() > entry.expiresAt) {
-      await del('cache', key);
-      return null;
-    }
-    return entry.data;
+  async saveWorkspace(data: Uint8Array): Promise<WorkspaceRecord> {
+    const rec: WorkspaceRecord = { data: new Blob([data as BlobPart]), bytes: data.length, savedAt: Date.now() };
+    await tx(['workspace'], 'readwrite', (t) => {
+      t.objectStore('workspace').put(rec, 'current');
+    });
+    return rec;
   },
 
-  async setPref(key: string, value: any) {
-    await put('preferences', { key, value });
+  async loadWorkspace(): Promise<WorkspaceRecord | null> {
+    return (await tx<WorkspaceRecord | undefined>(['workspace'], 'readonly', (t) => t.objectStore('workspace').get('current'))) || null;
   },
 
-  async getPref(key: string): Promise<any> {
-    const entry = await get('preferences', key);
-    return entry?.value;
+  async clearWorkspace(): Promise<void> {
+    await tx(['workspace'], 'readwrite', (t) => {
+      t.objectStore('workspace').delete('current');
+    });
   },
 
-  async getStorageUsage(): Promise<{ used: number; quota: number }> {
-    if ('storage' in navigator && 'estimate' in navigator.storage) {
-      const estimate = await navigator.storage.estimate();
-      return {
-        used: estimate.usage || 0,
-        quota: estimate.quota || 0,
-      };
-    }
-    return { used: 0, quota: 0 };
+  async getPref<T>(key: string, fallback: T): Promise<T> {
+    const v = await tx<T | undefined>(['prefs'], 'readonly', (t) => t.objectStore('prefs').get(key)).catch(() => undefined);
+    return v === undefined ? fallback : v;
   },
 
-  async cleanupCache() {
-    const entries = await getAll('cache');
-    const now = Date.now();
-    for (const entry of entries) {
-      if (now > entry.expiresAt) {
-        await del('cache', entry.key);
-      }
-    }
+  async setPref<T>(key: string, value: T): Promise<void> {
+    await tx(['prefs'], 'readwrite', (t) => {
+      t.objectStore('prefs').put(value, key);
+    }).catch(() => {});
   },
 
-  async clearAll() {
-    try {
-      const database = await getDB();
-      for (const name of Array.from(database.objectStoreNames)) {
-        const tx = database.transaction(name, 'readwrite');
-        tx.objectStore(name).clear();
-      }
-    } catch {  }
+  async usage(): Promise<{ used: number; quota: number }> {
+    if (!navigator.storage?.estimate) return { used: 0, quota: 0 };
+    const e = await navigator.storage.estimate();
+    return { used: e.usage || 0, quota: e.quota || 0 };
   },
 
-  async clearEphemeral() {
-    try {
-      const database = await getDB();
-      for (const name of ['sessions', 'cache']) {
-        if (database.objectStoreNames.contains(name)) {
-          const tx = database.transaction(name, 'readwrite');
-          tx.objectStore(name).clear();
-        }
-      }
-    } catch {  }
+  async clearAll(): Promise<void> {
+    await tx(['snapshotMeta', 'snapshotData', 'workspace', 'prefs'], 'readwrite', (t) => {
+      for (const s of ['snapshotMeta', 'snapshotData', 'workspace', 'prefs']) t.objectStore(s).clear();
+    });
   },
 };
-
-
