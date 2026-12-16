@@ -1,12 +1,13 @@
 import '@xterm/xterm/css/xterm.css';
 import './styles.css';
-import { VMSession, WORKSPACE, type Phase } from './vm/session';
+import { VMSession, WORKSPACE } from './vm/session';
 import { Workspace, baseName, joinPath, parentOf, relPath, type FsEntry } from './vm/workspace';
 import { CommandError, q } from './vm/control';
 import { IMAGES, DEFAULT_IMAGE_ID, findImage } from './vm/images';
 import type { VMSpec } from './vm/boot';
 import { storage, type SnapshotMeta } from './storage/idb';
 import { EditorPane, type Doc } from './ui/editor-pane';
+import { BootView } from './ui/boot-view';
 import { FileExplorer } from './ui/file-explorer';
 import { h, $, clear, download, pickFiles, timeAgo } from './ui/dom';
 import { icon, type IconName } from './ui/icons';
@@ -552,7 +553,7 @@ async function restartVM(s: VMSession | null = active): Promise<void> {
     if (s.spec.restoreWorkspace) await persistNow(s);
   }
   if (s === active) explorer.setStatus('loading');
-  s.restart();
+  await s.restart();
 }
 
 async function removeVM(s: VMSession): Promise<void> {
@@ -620,77 +621,32 @@ async function openNewVM(): Promise<void> {
   bootSession(res.spec);
 }
 
-const PHASES: { key: Phase; label: string }[] = [
-  { key: 'loading', label: 'Load image' },
-  { key: 'booting', label: 'Boot kernel' },
-  { key: 'login', label: 'Log in' },
-  { key: 'init', label: 'Prepare workspace' },
-];
+const bootView = new BootView($('#terminal-pane'), {
+  retry: (s) => void s.restart(),
+  remove: (s) => void removeVM(s),
+});
 
 function renderBoot(): void {
-  const el = $('#boot');
   const noVm = $('#no-vm');
   const s = active;
+  bootView.show(s);
   noVm.hidden = !!s;
-  if (!s) {
-    el.hidden = true;
-    clear(noVm);
-    noVm.append(
-      h(
-        'div',
-        { class: 'no-vm-card' },
-        h('div', { class: 'empty-mark' }, icon('cpu', 22)),
-        h('div', { class: 'empty-title' }, 'No machine running'),
-        h('div', { class: 'empty-sub' }, 'Start a fresh VM or restore one from a snapshot.'),
-        h('div', { class: 'row-gap' },
-          h('button', { class: 'btn primary sm', type: 'button', onclick: () => void openNewVM() }, icon('plus', 14), 'New VM'),
-          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => openSnapshots() }, icon('history', 14), 'Snapshots'),
-        ),
-      ),
-    );
-    return;
-  }
-  const show = s.phase !== 'ready';
-  el.hidden = !show;
-  el.classList.toggle('error', s.phase === 'error');
-  if (!show) return;
-  clear(el);
-  const order = PHASES.map((p) => p.key);
-  const cur = s.phase === 'error' ? -1 : order.indexOf(s.phase === 'login' && s.spec.image.id === 'buildroot-6.8' ? 'login' : s.phase);
-  const secs = ((performance.now() - s.startedAt) / 1000).toFixed(1);
-  const steps = h('ol', { class: 'boot-steps' });
-  PHASES.forEach((p, i) => {
-    const state = s.phase === 'error' ? (i === 0 ? 'done' : '') : i < cur ? 'done' : i === cur ? 'now' : '';
-    steps.append(h('li', { class: `boot-step ${state}` }, h('span', { class: 'boot-dot' }, state === 'done' ? icon('check', 11) : null), p.label));
-  });
-  const pct = s.phase === 'loading' ? Math.round(s.progress * 100) : null;
-  el.append(
+  if (s) return;
+  clear(noVm);
+  noVm.append(
     h(
       'div',
-      { class: 'boot-card' },
-      h('div', { class: 'boot-head' },
-        h('span', { class: `boot-led ${s.phase === 'error' ? 'err' : ''}` }),
-        h('span', { class: 'boot-name' }, s.name),
-        h('span', { class: 'boot-time', 'data-boot-timer': '1' }, `${secs}s`),
+      { class: 'no-vm-card' },
+      h('div', { class: 'empty-mark' }, icon('cpu', 22)),
+      h('div', { class: 'empty-title' }, 'No machine running'),
+      h('div', { class: 'empty-sub' }, 'Start a fresh VM or restore one from a snapshot.'),
+      h('div', { class: 'row-gap' },
+        h('button', { class: 'btn primary sm', type: 'button', onclick: () => void openNewVM() }, icon('plus', 14), 'New VM'),
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => openSnapshots() }, icon('history', 14), 'Snapshots'),
       ),
-      h('div', { class: 'boot-detail' }, s.phase === 'error' ? s.error || 'Something went wrong' : `${s.detail}${pct !== null && pct > 0 ? ` · ${pct}%` : ''}`),
-      h('div', { class: 'boot-progress' }, h('i', { style: `transform:scaleX(${s.phase === 'error' ? 1 : Math.max(0.04, (cur + (pct !== null ? s.progress : 0.5)) / PHASES.length)})` })),
-      s.phase === 'error'
-        ? h('div', { class: 'row-gap' },
-            h('button', { class: 'btn primary xs', type: 'button', onclick: () => s.restart() }, icon('restart', 12), 'Retry'),
-            h('button', { class: 'btn ghost xs', type: 'button', onclick: () => void removeVM(s) }, 'Remove'),
-          )
-        : steps,
     ),
   );
 }
-
-setInterval(() => {
-  const s = active;
-  if (!s || s.phase === 'ready' || s.phase === 'error') return;
-  const t = document.querySelector<HTMLElement>('[data-boot-timer]');
-  if (t) t.textContent = `${((performance.now() - s.startedAt) / 1000).toFixed(1)}s`;
-}, 100);
 
 function phaseLabel(s: VMSession): string {
   switch (s.phase) {

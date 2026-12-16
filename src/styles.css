@@ -1243,142 +1243,247 @@ kbd {
   background: transparent !important;
 }
 
-.boot {
+.boot-stage {
   position: absolute;
-  top: 46px;
-  right: 14px;
-  z-index: 10;
-  pointer-events: none;
-  animation: boot-in 260ms var(--ease);
+  inset: 34px 0 0;
+  z-index: 8;
+  display: grid;
+  place-items: center;
+  background: var(--editor-bg);
+  overflow: hidden;
+  transition: opacity 380ms var(--ease);
 }
 
-@keyframes boot-in {
-  from {
-    opacity: 0;
-    transform: translateY(-6px);
+.boot-stage::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.07) 1px, transparent 1.3px);
+  background-size: 22px 22px;
+  background-position: center;
+  -webkit-mask-image: radial-gradient(ellipse 55% 60% at 50% 50%, #000 0%, transparent 72%);
+  mask-image: radial-gradient(ellipse 55% 60% at 50% 50%, #000 0%, transparent 72%);
+}
+
+.boot-stage::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 640px;
+  height: 640px;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(circle, rgba(255, 74, 28, 0.09) 0%, transparent 58%);
+  animation: breathe 3.2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.boot-stage.error::after {
+  background: radial-gradient(circle, rgba(255, 90, 82, 0.08) 0%, transparent 58%);
+  animation: none;
+}
+
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
   }
 }
 
-.boot-card {
-  pointer-events: auto;
-  width: 300px;
-  padding: 14px 16px 14px;
-  border-radius: 12px;
-  background: rgba(20, 20, 23, 0.86);
-  backdrop-filter: blur(14px) saturate(140%);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-lg);
+.boot-stage.leaving {
+  opacity: 0;
+  pointer-events: none;
 }
 
-.boot-head {
+.boot-stage.leaving .bs-inner {
+  transform: translateY(-8px) scale(0.985);
+}
+
+.bs-inner {
+  position: relative;
+  z-index: 1;
+  width: min(440px, calc(100% - 48px));
+  display: flex;
+  flex-direction: column;
+  transition: transform 380ms var(--ease);
+  animation: bs-in 420ms var(--ease);
+}
+
+@keyframes bs-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+.bs-head {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
+  min-width: 0;
 }
 
-.boot-led {
+.bs-led {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: var(--accent);
-  animation: ring 1.3s ease-out infinite;
+  flex-shrink: 0;
+  animation: ring 1.4s ease-out infinite;
 }
 
-.boot-led.err {
+.boot-stage.error .bs-led {
   background: var(--red);
   animation: none;
 }
 
-.boot-name {
+.bs-name {
   font-weight: 650;
-  font-size: 13px;
+  font-size: 13.5px;
 }
 
-.boot-time {
-  margin-left: auto;
+.bs-meta {
   font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--text-muted);
+  font-size: 11.5px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bs-timer {
+  margin: 10px 0 20px;
+  font-family: var(--font-mono);
+  font-size: 46px;
+  font-weight: 500;
+  letter-spacing: -0.045em;
+  line-height: 1;
   font-variant-numeric: tabular-nums;
+  color: var(--text);
 }
 
-.boot-detail {
-  margin: 6px 0 10px;
-  font-size: 12px;
-  color: var(--text-muted);
+.boot-stage.error .bs-timer {
+  color: var(--text-faint);
 }
 
-.boot.error .boot-detail {
-  color: #ff8a84;
+.bs-unit {
+  font-size: 20px;
+  color: var(--text-faint);
+  margin-left: 3px;
+  letter-spacing: 0;
 }
 
-.boot-progress {
+.bs-steps {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.bs-bar {
   height: 3px;
   border-radius: 3px;
   background: var(--surface-3);
   overflow: hidden;
-  margin-bottom: 12px;
 }
 
-.boot-progress i {
+.bs-bar i {
   display: block;
   height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transform: scaleX(0);
   transform-origin: left;
-  background: linear-gradient(90deg, #ff4a1c, #ff8a4c);
-  transition: transform 400ms var(--ease);
+  transition: transform 520ms var(--ease), background-color 200ms;
 }
 
-.boot.error .boot-progress i {
+.bs-step.now:not(.measured) .bs-bar i {
+  transform: scaleX(1) !important;
+  background: linear-gradient(90deg, transparent 0%, var(--accent) 50%, transparent 100%) no-repeat;
+  background-size: 60% 100%;
+  animation: sweep 1.25s ease-in-out infinite;
+}
+
+@keyframes sweep {
+  from {
+    background-position: -120% 0;
+  }
+  to {
+    background-position: 220% 0;
+  }
+}
+
+.bs-step.failed .bs-bar i {
   background: var(--red);
 }
 
-.boot-steps {
-  list-style: none;
-  display: grid;
-  gap: 7px;
-}
-
-.boot-step {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  font-size: 12px;
+.bs-label {
+  display: block;
+  margin-top: 9px;
+  font-size: 11.5px;
   color: var(--text-faint);
   transition: color 200ms;
 }
 
-.boot-step.done {
+.bs-step.done .bs-label {
   color: var(--text-muted);
 }
 
-.boot-step.now {
+.bs-step.now .bs-label {
   color: var(--text);
+  font-weight: 600;
 }
 
-.boot-dot {
-  width: 15px;
-  height: 15px;
-  border-radius: 50%;
-  border: 1.5px solid var(--border-strong);
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-  transition: all 200ms;
+.bs-step.failed .bs-label {
+  color: #ff8a84;
 }
 
-.boot-step.done .boot-dot {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-ink);
+.bs-detail {
+  margin-top: 22px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  min-height: 18px;
 }
 
-.boot-step.done .boot-dot .icon {
-  stroke-width: 3;
+.boot-stage.error .bs-detail {
+  color: #ff8a84;
 }
 
-.boot-step.now .boot-dot {
-  border-color: var(--accent);
-  animation: ring 1.3s ease-out infinite;
+.bs-ticker {
+  position: relative;
+  margin-top: 6px;
+  padding-left: 14px;
+  height: 18px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 18px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bs-ticker::before {
+  content: '\203A';
+  position: absolute;
+  left: 0;
+  color: var(--accent);
+}
+
+.boot-stage.error .bs-ticker {
+  display: none;
+}
+
+.bs-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.bs-actions:empty {
+  display: none;
 }
 
 .no-vm {
