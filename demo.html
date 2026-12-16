@@ -11,257 +11,242 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
 </head>
-<body>
-  <div class="progress"><i id="progress"></i></div>
-
-  <header class="nav">
-    <a class="brand" href="./"><span class="brand-mark"></span><span class="brand-word">VOID<b>BOX</b></span></a>
-    <nav>
-      <a href="#story">How it works</a>
-      <a href="https://github.com/aaryanparveen/voidbox" target="_blank" rel="noopener">GitHub</a>
-      <a class="nav-cta" href="./">Open voidbox</a>
+<body class="demo">
+  <header class="topbar d-top">
+    <a class="brand" href="./" aria-label="voidbox">
+      <span class="brand-mark"></span>
+      <span class="brand-word">VOID<b>BOX</b></span>
+    </a>
+    <nav class="top-actions">
+      <a class="btn ghost sm" href="https://github.com/aaryanparveen/voidbox" target="_blank" rel="noopener"><span data-icon="github"></span>Source</a>
+      <a class="btn primary sm" href="./"><span data-icon="play"></span>Open voidbox</a>
     </nav>
   </header>
 
-  <section class="hero">
-    <div class="hero-glow"></div>
-    <div class="hero-grid"></div>
-    <div class="hero-copy">
-      <p class="eyebrow"><span class="dot"></span>x86 Linux · WebAssembly · zero servers</p>
-      <h1>A whole computer,<br /><span class="accent">inside this tab.</span></h1>
-      <p class="lede">voidbox boots a real Linux kernel in your browser in about five seconds. No backend, no sign-up, nothing installed. Scroll to watch what actually happens.</p>
-      <div class="hero-actions">
-        <a class="btn primary" href="./">Boot a VM</a>
-        <a class="btn ghost" href="#story">See how it works <span class="arrow">↓</span></a>
+  <aside class="sidebar d-side">
+    <section class="side-section grow">
+      <div class="side-head"><span class="side-title">Chapters</span></div>
+      <div class="tree d-chapters" id="chapters"></div>
+    </section>
+    <div class="sync d-hint"><span data-icon="info"></span><span class="sync-text">Scroll, or pick a chapter</span></div>
+  </aside>
+
+  <main class="d-main">
+    <div class="d-doc">
+      <div class="tabs d-tabs"><div class="tab active"><span class="tab-icon tone-blue"><span data-icon="fileText"></span></span><span class="tab-name">how-it-works.md</span></div></div>
+      <div class="d-steps">
+        <article class="d-step" data-step="0" data-title="Overview" data-icon="box">
+          <span class="d-num">00</span>
+          <h1>A whole computer, inside this tab.</h1>
+          <p>voidbox boots a real x86 Linux kernel in your browser in about five seconds. No backend, no sign-up, nothing installed. This page walks through what happens underneath, one piece at a time.</p>
+          <div class="d-kv">
+            <div><span>to a shell</span><b>~5 s</b></div>
+            <div><span>servers</span><b>0</b></div>
+            <div><span>serial ports</span><b>2</b></div>
+            <div><span>1 MB over 9p</span><b>0.5 s</b></div>
+          </div>
+          <div class="d-actions">
+            <a class="btn primary sm" href="./"><span data-icon="play"></span>Boot a VM</a>
+            <a class="btn ghost sm" href="#step-1">Start reading <span data-icon="chevronDown"></span></a>
+          </div>
+        </article>
+
+        <article class="d-step" data-step="1" data-title="Download" data-icon="download" id="step-1">
+          <span class="d-num">01</span>
+          <h2>The machine arrives.</h2>
+          <p>Your browser downloads three files: a BIOS, the <code>v86</code> emulator compiled to WebAssembly, and a 10 MB Linux kernel with a busybox userland built in. That is the whole computer.</p>
+          <p class="d-note">After the first visit they come from the HTTP cache, so the next boot skips this step.</p>
+        </article>
+
+        <article class="d-step" data-step="2" data-title="Recompile" data-icon="cpu">
+          <span class="d-num">02</span>
+          <h2>WebAssembly plays the CPU.</h2>
+          <p>v86 decodes x86 machine code and recompiles hot basic blocks into WebAssembly, which the browser compiles again to native code. Memory, the interrupt controller, disks and UARTs are emulated in the same module.</p>
+        </article>
+
+        <article class="d-step" data-step="3" data-title="Boot" data-icon="terminal">
+          <span class="d-num">03</span>
+          <h2>Linux boots for real.</h2>
+          <p>A 6.8 kernel decompresses, probes the emulated hardware, finds two 16550A UARTs and a virtio network card, and starts init. The log on the right is the kernel writing to <code>ttyS0</code>.</p>
+        </article>
+
+        <article class="d-step" data-step="4" data-title="Serial ports" data-icon="link">
+          <span class="d-num">04</span>
+          <h2>Two serial ports, two jobs.</h2>
+          <p><code>ttyS0</code> is your terminal. <code>ttyS1</code> is voidbox's private line to a second, hidden shell that it starts right after login.</p>
+          <p>Every command on that line is wrapped in control-character markers, so the app knows where each answer starts and ends, and its exit code. Nothing is ever typed into your terminal.</p>
+        </article>
+
+        <article class="d-step" data-step="5" data-title="File transfer" data-icon="upload">
+          <span class="d-num">05</span>
+          <h2>Files cross over two ways.</h2>
+          <p>On Buildroot 6.8 a virtio 9p share lets the page drop bytes straight into the guest: about a megabyte in half a second.</p>
+          <p>Without 9p, files are base64-encoded, sent over <code>ttyS1</code> in acknowledged chunks and decoded by <code>uudecode</code>. voidbox probes 9p at boot and falls back on its own.</p>
+        </article>
+
+        <article class="d-step" data-step="6" data-title="Workspace sync" data-icon="cloudCheck">
+          <span class="d-num">06</span>
+          <h2>The workspace lives in RAM, and remembers.</h2>
+          <p><code>/workspace</code> is a tmpfs. Every two seconds voidbox asks the guest whether anything changed since the last check.</p>
+          <p>If something did, the folder is tarred, gzipped and stored in IndexedDB. The next boot unpacks it before you type.</p>
+        </article>
+
+        <article class="d-step" data-step="7" data-title="Snapshots" data-icon="camera">
+          <span class="d-num">07</span>
+          <h2>Snapshots freeze the whole machine.</h2>
+          <p>A snapshot captures CPU registers, all of RAM and every device. Restore it and the machine carries on mid-loop, with shell variables still set.</p>
+          <p class="d-note">A 128 MB machine is usually around 45 MB. Export it as a <code>.voidbox</code> file and import it anywhere.</p>
+        </article>
+
+        <article class="d-step" data-step="8" data-title="Network" data-icon="wifi">
+          <span class="d-num">08</span>
+          <h2>The network is your browser.</h2>
+          <p>The guest's network card is wired to a small router inside v86. DHCP and DNS are answered locally, and HTTP requests turn into <code>fetch()</code> calls from this page.</p>
+          <p class="d-note">Plain HTTP to sites that allow cross-origin requests. No relay server sees the traffic.</p>
+        </article>
+
+        <article class="d-step" data-step="9" data-title="Try it" data-icon="play">
+          <span class="d-num">09</span>
+          <h2>That is the whole trick.</h2>
+          <p>Every byte runs on your machine, in one tab. Close it and it is gone, unless you snapshot it.</p>
+          <div class="d-actions">
+            <a class="btn primary sm" href="./"><span data-icon="play"></span>Open voidbox</a>
+            <a class="btn ghost sm" href="https://github.com/aaryanparveen/voidbox" target="_blank" rel="noopener"><span data-icon="github"></span>Read the source</a>
+          </div>
+        </article>
       </div>
     </div>
-    <div class="hero-window" id="hero-window">
-      <div class="win-bar"><i></i><i></i><i></i><span>voidbox · sandbox</span></div>
-      <div class="win-body">
-        <aside class="win-side">
-          <div class="ws-title">Machines</div>
-          <div class="ws-vm"><span class="led"></span><div><b>sandbox</b><small>Buildroot 6.8 · 128 MB</small></div></div>
-          <div class="ws-title">Workspace</div>
-          <div class="ws-file f-dir">src</div>
-          <div class="ws-file f-lua">hello.lua</div>
-          <div class="ws-file f-txt">notes.md</div>
-        </aside>
-        <div class="win-term" id="hero-term"></div>
+
+    <section class="d-stage" id="stage">
+      <div class="pane-head">
+        <div class="pane-title"><span id="stage-icon"></span><span id="stage-title">Overview</span><span class="pane-chip"><span class="vm-led ready"></span>sandbox</span></div>
+        <span class="d-count" id="stage-count">00 / 09</span>
       </div>
-    </div>
-    <div class="stats">
-      <div><b data-count="5">~5</b><span>seconds to a shell</span></div>
-      <div><b>0</b><span>servers involved</span></div>
-      <div><b>2</b><span>serial ports, two jobs</span></div>
-      <div><b>1 MB</b><span>moved in half a second</span></div>
-    </div>
-  </section>
+      <div class="d-body">
+        <div class="d-scene d-term-scene" data-scene="0"><div class="d-term" id="intro-term"></div></div>
 
-  <section class="story" id="story">
-    <div class="steps">
-      <article class="step" data-step="0">
-        <span class="step-num">01</span>
-        <h2>First, the machine arrives.</h2>
-        <p>Your browser downloads three things: a BIOS, the <code>v86</code> emulator compiled to WebAssembly, and a 10 MB Linux kernel with a tiny busybox userland baked in. That is the entire computer.</p>
-        <p class="aside">After the first visit they come from cache, so the next boot starts instantly.</p>
-      </article>
-      <article class="step" data-step="1">
-        <span class="step-num">02</span>
-        <h2>WebAssembly pretends to be an Intel CPU.</h2>
-        <p>v86 reads x86 machine code one basic block at a time and recompiles hot blocks into WebAssembly, which your browser then compiles to native code. Tens of millions of guest instructions run every second.</p>
-        <p class="aside">The CPU, memory, interrupt controller, disks and serial ports are all emulated in that one module.</p>
-      </article>
-      <article class="step" data-step="2">
-        <span class="step-num">03</span>
-        <h2>Linux boots for real.</h2>
-        <p>This is not a simulation of a terminal. A real 6.8 kernel decompresses, probes the emulated hardware, finds two 16550A UARTs and a virtio network card, and starts init. The log you see is the kernel talking.</p>
-      </article>
-      <article class="step" data-step="3">
-        <span class="step-num">04</span>
-        <h2>Two serial ports, two jobs.</h2>
-        <p><code>ttyS0</code> is yours: every keystroke in the terminal goes in as bytes and the shell's output comes back out. <code>ttyS1</code> is voidbox's private line to a second, hidden shell.</p>
-        <p>Every command on it is wrapped in control-character markers, so the app can tell exactly where an answer starts and ends, and the exit code, without ever typing into your terminal.</p>
-      </article>
-      <article class="step" data-step="4">
-        <span class="step-num">05</span>
-        <h2>Files cross the wall two ways.</h2>
-        <p>On the modern image, a virtio 9p shared folder lets the browser drop bytes straight into the guest. A megabyte moves in about half a second.</p>
-        <p>When 9p is not available, files are base64-encoded and streamed over the control serial line in acknowledged chunks, then decoded by <code>uudecode</code> inside the VM. Slower, but it works on any image.</p>
-      </article>
-      <article class="step" data-step="5">
-        <span class="step-num">06</span>
-        <h2>Your workspace lives in RAM, and remembers.</h2>
-        <p><code>/workspace</code> is a tmpfs: fast, and gone when the VM is. So every two seconds voidbox asks the guest one question: did anything change since last time?</p>
-        <p>If yes, the folder is tarred, gzipped and tucked into IndexedDB. Next boot, it is unpacked before you touch anything.</p>
-      </article>
-      <article class="step" data-step="6">
-        <span class="step-num">07</span>
-        <h2>Snapshots freeze the whole machine.</h2>
-        <p>A snapshot captures CPU registers, all of RAM and every device, mid-instruction. Restore it and the machine continues as if nothing happened: running loops keep counting, shell variables are still set.</p>
-        <p class="aside">A 128 MB machine snapshot is usually around 45 MB, stored in your browser. Export one and open it anywhere.</p>
-      </article>
-      <article class="step" data-step="7">
-        <span class="step-num">08</span>
-        <h2>The network is your browser.</h2>
-        <p>The guest's virtio network card is wired to a tiny router inside v86. DHCP and DNS are answered locally, and HTTP requests become ordinary <code>fetch()</code> calls from this page.</p>
-        <p class="aside">That means plain HTTP to sites that allow cross-origin requests. No relay server sees your traffic.</p>
-      </article>
-    </div>
-
-    <div class="stage-wrap">
-      <div class="stage" id="stage" data-scene="0">
-        <div class="stage-head">
-          <span class="stage-num" id="stage-num">01</span>
-          <span class="stage-title" id="stage-title">Download</span>
-          <span class="stage-dots" id="stage-dots"></span>
+        <div class="d-scene" data-scene="1">
+          <div class="d-card d-dl">
+            <div class="d-label">Downloading</div>
+            <div class="d-dl-row" style="--d:0"><span class="snap-icon"><span data-icon="memory"></span></span><div class="d-dl-main"><div class="d-dl-top"><b>seabios.bin</b><span>128 KB</span></div><div class="d-bar"><i></i></div></div></div>
+            <div class="d-dl-row" style="--d:1"><span class="snap-icon"><span data-icon="cpu"></span></span><div class="d-dl-main"><div class="d-dl-top"><b>v86.wasm</b><span>2.0 MB</span></div><div class="d-bar"><i></i></div></div></div>
+            <div class="d-dl-row" style="--d:2"><span class="snap-icon"><span data-icon="box"></span></span><div class="d-dl-main"><div class="d-dl-top"><b>buildroot-bzimage68.bin</b><span>10 MB</span></div><div class="d-bar"><i></i></div></div></div>
+            <div class="d-dl-total"><span>Total</span><b id="dl-total">0.0 MB</b><em>cached next time</em></div>
+          </div>
         </div>
 
-        <div class="scene" data-scene="0">
-          <div class="browser">
-            <div class="b-bar"><i></i><i></i><i></i><div class="b-url">voidbox / tab</div></div>
-            <div class="b-body">
-              <div class="dl" style="--d:0"><span class="dl-ic bios"></span><div class="dl-main"><div class="dl-row"><b>seabios.bin</b><span>128 KB</span></div><div class="dl-bar"><i></i></div></div></div>
-              <div class="dl" style="--d:1"><span class="dl-ic wasm"></span><div class="dl-main"><div class="dl-row"><b>v86.wasm</b><span>2.0 MB</span></div><div class="dl-bar"><i></i></div></div></div>
-              <div class="dl" style="--d:2"><span class="dl-ic kern"></span><div class="dl-main"><div class="dl-row"><b>buildroot-bzimage68.bin</b><span>10 MB</span></div><div class="dl-bar"><i></i></div></div></div>
-              <div class="dl-total"><span>Total</span><b id="dl-total">0.0 MB</b><em>then cached</em></div>
+        <div class="d-scene" data-scene="2">
+          <div class="d-jit">
+            <div class="d-card"><div class="d-label">x86 machine code</div><div class="d-code" id="x86"></div></div>
+            <div class="d-jit-mid"><span data-icon="chevronRight"></span></div>
+            <div class="d-card"><div class="d-label">WebAssembly</div><div class="d-code" id="wasm"></div></div>
+            <div class="d-card d-jit-foot"><span>guest instructions executed <em>illustrative</em></span><b id="ips">0</b></div>
+          </div>
+        </div>
+
+        <div class="d-scene d-term-scene" data-scene="3"><div class="d-term" id="bootlog"></div></div>
+
+        <div class="d-scene" data-scene="4">
+          <div class="d-ports">
+            <div class="d-port-grid">
+              <div class="d-card d-node"><b>ash</b><span>your shell</span></div>
+              <div class="d-wire"><span class="d-wire-label">ttyS0 · 0x3F8 · irq 4</span><div class="d-line"><i></i><i></i><i></i></div></div>
+              <div class="d-card d-node"><b>Terminal</b><span>xterm.js</span></div>
+              <div class="d-card d-node alt"><b>sh</b><span>control shell</span></div>
+              <div class="d-wire alt"><span class="d-wire-label">ttyS1 · 0x2F8 · irq 3</span><div class="d-line"><i></i><i></i><i></i></div></div>
+              <div class="d-card d-node alt"><b>voidbox</b><span>explorer, editor, sync</span></div>
+            </div>
+            <div class="d-card d-frame">
+              <div class="d-label">Sent on ttyS1</div>
+              <code><span class="d-m">printf '\001B42\002'</span>; { ls /workspace } 2&gt;&amp;1; <span class="d-m">printf '\001E42:%d\002' $?</span></code>
+              <div class="d-label">Received</div>
+              <code><span class="d-mk">SOH B42 STX</span> hello.lua notes.md src <span class="d-mk">SOH E42:0 STX</span></code>
             </div>
           </div>
         </div>
 
-        <div class="scene" data-scene="1">
-          <div class="jit">
-            <div class="jit-col">
-              <div class="jit-label">x86 machine code</div>
-              <div class="jit-code" id="x86"></div>
+        <div class="d-scene" data-scene="5">
+          <div class="d-lanes">
+            <div class="d-card d-lane">
+              <div class="d-lane-head"><b>9p shared folder</b><span>virtio · Buildroot 6.8</span></div>
+              <div class="d-track"><div class="d-blob">hello.tar.gz</div></div>
+              <div class="d-lane-stat"><b>1 MB</b> in <b>0.5 s</b></div>
             </div>
-            <div class="jit-arrow"><svg viewBox="0 0 80 40"><path d="M4 20h64" /><path d="m60 12 10 8-10 8" /></svg><span>recompile</span></div>
-            <div class="jit-col">
-              <div class="jit-label">WebAssembly</div>
-              <div class="jit-code wasm" id="wasm"></div>
-            </div>
-            <div class="jit-foot"><span>guest instructions executed</span><b id="ips">0</b></div>
-          </div>
-        </div>
-
-        <div class="scene" data-scene="2">
-          <div class="term">
-            <div class="term-bar"><span class="led"></span>ttyS0 · kernel console</div>
-            <div class="term-body" id="bootlog"></div>
-          </div>
-        </div>
-
-        <div class="scene" data-scene="3">
-          <div class="ports">
-            <svg class="ports-svg" viewBox="10 36 540 230" preserveAspectRatio="xMidYMid meet">
-              <defs>
-                <linearGradient id="wire" x1="0" x2="1"><stop offset="0" stop-color="#ff4a1c" stop-opacity=".15" /><stop offset=".5" stop-color="#ff4a1c" stop-opacity=".7" /><stop offset="1" stop-color="#ff4a1c" stop-opacity=".15" /></linearGradient>
-              </defs>
-              <rect class="p-box" x="16" y="40" width="190" height="220" rx="16" />
-              <text class="p-cap" x="36" y="70">VM · Linux</text>
-              <rect class="p-proc" x="36" y="92" width="150" height="56" rx="10" />
-              <text class="p-t" x="52" y="116">ash</text><text class="p-s" x="52" y="134">your shell</text>
-              <rect class="p-proc alt" x="36" y="176" width="150" height="56" rx="10" />
-              <text class="p-t" x="52" y="200">sh</text><text class="p-s" x="52" y="218">control shell</text>
-              <path class="p-wire" d="M186 120 H374" />
-              <path class="p-wire alt" d="M186 204 H374" />
-              <text class="p-port" x="210" y="110">ttyS0 · 0x3F8 · irq 4</text>
-              <text class="p-port" x="210" y="194">ttyS1 · 0x2F8 · irq 3</text>
-              <g class="p-pkts a"><circle r="3.5" cy="120" /><circle r="3.5" cy="120" /><circle r="3.5" cy="120" /></g>
-              <g class="p-pkts b"><circle r="3.5" cy="204" /><circle r="3.5" cy="204" /><circle r="3.5" cy="204" /></g>
-              <rect class="p-dest" x="374" y="92" width="170" height="56" rx="10" />
-              <text class="p-t" x="392" y="116">Terminal</text><text class="p-s" x="392" y="134">xterm.js, what you see</text>
-              <rect class="p-dest alt" x="374" y="176" width="170" height="56" rx="10" />
-              <text class="p-t" x="392" y="200">voidbox</text><text class="p-s" x="392" y="218">explorer, editor, sync</text>
-            </svg>
-            <div class="frame">
-              <div class="frame-label">what voidbox sends on ttyS1</div>
-              <code><span class="m">printf '\001B42\002'</span>; { ls /workspace } 2&gt;&amp;1; <span class="m">printf '\001E42:%d\002' $?</span></code>
-              <div class="frame-label">what comes back</div>
-              <code class="resp"><span class="mk"><i>SOH</i>B42<i>STX</i></span> hello.lua · notes.md · src <span class="mk"><i>SOH</i>E42:0<i>STX</i></span></code>
+            <div class="d-card d-lane">
+              <div class="d-lane-head"><b>Serial and base64</b><span>ttyS1 · any image</span></div>
+              <div class="d-track"><div class="d-chunks"><div class="d-chunks-row" id="chunks"></div></div></div>
+              <div class="d-lane-stat"><b>~75 KB/s</b> in acknowledged 2.4 KB chunks</div>
             </div>
           </div>
         </div>
 
-        <div class="scene" data-scene="4">
-          <div class="lanes">
-            <div class="lane fast">
-              <div class="lane-head"><b>9p shared folder</b><span>virtio · Buildroot 6.8</span></div>
-              <div class="lane-track"><div class="blob"><span>hello.tar.gz</span></div></div>
-              <div class="lane-stat"><b>1 MB</b> in <b>0.5 s</b></div>
+        <div class="d-scene" data-scene="6">
+          <div class="d-syncs">
+            <div class="d-card d-tree">
+              <div class="d-label">/workspace · tmpfs</div>
+              <div class="tree-row"><span class="tree-icon tone-folder"><span data-icon="folder"></span></span><span class="tree-label">src</span></div>
+              <div class="tree-row"><span class="tree-icon tone-blue"><span data-icon="fileCode"></span></span><span class="tree-label">main.lua</span></div>
+              <div class="tree-row"><span class="tree-icon tone-blue"><span data-icon="fileText"></span></span><span class="tree-label">notes.md</span></div>
+              <div class="tree-row selected"><span class="tree-icon tone-muted"><span data-icon="file"></span></span><span class="tree-label">todo.txt</span><em class="d-changed">changed</em></div>
             </div>
-            <div class="lane slow">
-              <div class="lane-head"><b>Serial + base64</b><span>ttyS1 · any image</span></div>
-              <div class="lane-track"><div class="chunks"><div class="chunks-row" id="chunks"></div></div></div>
-              <div class="lane-stat"><b>~75 KB/s</b> · acknowledged 2.4 KB chunks</div>
+            <div class="d-flow">
+              <div class="d-card d-step-card"><span data-icon="refresh"></span><code>find /workspace -newer stamp</code></div>
+              <div class="d-arrow"></div>
+              <div class="d-card d-step-card"><span data-icon="archive"></span><code>tar cf - . | gzip</code></div>
+              <div class="d-arrow"></div>
+              <div class="d-card d-step-card"><span data-icon="memory"></span><span>IndexedDB, this browser only</span></div>
             </div>
-            <div class="lane-note">voidbox probes 9p at boot with a round trip in both directions, and falls back to serial automatically if anything is off.</div>
+            <div class="sync d-syncline"><span data-icon="cloudCheck"></span><span class="sync-text">Kept in browser · 2.1 KB · just now</span></div>
           </div>
         </div>
 
-        <div class="scene" data-scene="5">
-          <div class="sync">
-            <div class="s-tree">
-              <div class="s-cap">/workspace · tmpfs</div>
-              <div class="s-f d">src</div>
-              <div class="s-f l">main.lua</div>
-              <div class="s-f t">notes.md</div>
-              <div class="s-f n">todo.txt<em>changed</em></div>
+        <div class="d-scene" data-scene="7">
+          <div class="d-snapwrap">
+            <div class="d-card d-proc">
+              <div class="d-proc-head"><span class="vm-led ready" id="snap-led"></span><b>sandbox</b><em id="snap-state">running</em></div>
+              <code>i=0; while true; do i=$((i+1)); done</code>
+              <div class="d-count-big" id="snap-count">0</div>
             </div>
-            <div class="s-poll"><span class="s-clock"></span><code>find /workspace -newer stamp</code></div>
-            <div class="s-pipe"><div class="s-pack">tar · gzip<small id="pack-size">2.1 KB</small></div></div>
-            <div class="s-db"><div class="cyl"><i></i><i></i><i></i></div><b>IndexedDB</b><span>this browser only</span></div>
-            <div class="s-back">next boot: unpacked before you type</div>
-          </div>
-        </div>
-
-        <div class="scene" data-scene="6">
-          <div class="snap">
-            <div class="snap-proc">
-              <div class="sp-bar"><span class="led"></span>sandbox<em id="snap-state">running</em></div>
-              <code>$ i=0; while true; do i=$((i+1)); done</code>
-              <div class="sp-count" id="snap-count">0</div>
-            </div>
-            <div class="snap-flash"></div>
-            <div class="snap-film">
-              <div class="film-row"><span>CPU registers</span><i style="--w:.18"></i></div>
-              <div class="film-row"><span>128 MB RAM</span><i style="--w:1"></i></div>
-              <div class="film-row"><span>devices · 9p · net</span><i style="--w:.34"></i></div>
-              <div class="film-total"><b>~45 MB</b> snapshot</div>
+            <div class="snap-list d-snaplist">
+              <div class="snap">
+                <div class="snap-icon"><span data-icon="cpu"></span></div>
+                <div class="snap-main"><div class="snap-name">before-refactor</div><div class="snap-meta">Buildroot 6.8 · 128 MB · 45.4 MB · just now</div></div>
+                <div class="snap-actions"><span class="btn primary xs d-restore"><span data-icon="play"></span>Restore</span></div>
+              </div>
             </div>
           </div>
         </div>
 
-        <div class="scene" data-scene="7">
-          <div class="net">
-            <div class="n-node guest"><b>wget</b><span>inside the VM</span></div>
-            <div class="n-link"><i></i></div>
-            <div class="n-node"><b>virtio-net</b><span>emulated NIC</span></div>
-            <div class="n-link"><i></i></div>
-            <div class="n-node router"><b>v86 router</b><span>DHCP · DNS · TCP</span></div>
-            <div class="n-link"><i></i></div>
-            <div class="n-node fetch"><b>fetch()</b><span>this tab</span></div>
-            <div class="n-link"><i></i></div>
-            <div class="n-node web"><b>the web</b><span>CORS-enabled HTTP</span></div>
-            <code class="n-cmd">$ wget -qO- http://httpbin.org/get<br /><span class="dim">{ "url": "http://httpbin.org/get", ... }</span></code>
+        <div class="d-scene" data-scene="8">
+          <div class="d-net">
+            <div class="d-card d-hop"><b>wget</b><span>inside the VM</span></div>
+            <div class="d-link"><i></i></div>
+            <div class="d-card d-hop"><b>virtio-net</b><span>emulated NIC</span></div>
+            <div class="d-link"><i></i></div>
+            <div class="d-card d-hop"><b>v86 router</b><span>DHCP, DNS, TCP</span></div>
+            <div class="d-link"><i></i></div>
+            <div class="d-card d-hop"><b>fetch()</b><span>this tab</span></div>
+            <div class="d-link"><i></i></div>
+            <div class="d-card d-hop"><b>the web</b><span>CORS-enabled HTTP</span></div>
+            <code class="d-netcmd">$ wget -qO- http://httpbin.org/get<br /><span>{ "url": "http://httpbin.org/get", ... }</span></code>
+          </div>
+        </div>
+
+        <div class="d-scene" data-scene="9">
+          <div class="no-vm-card">
+            <div class="empty-mark"><span data-icon="cpu"></span></div>
+            <div class="empty-title">No machine running yet</div>
+            <div class="empty-sub">Boots in about five seconds, entirely inside the tab.</div>
+            <div class="row-gap"><a class="btn primary sm" href="./"><span data-icon="plus"></span>New VM</a></div>
           </div>
         </div>
       </div>
-    </div>
-  </section>
+    </section>
+  </main>
 
-  <section class="cta">
-    <div class="cta-glow"></div>
-    <h2>That is the whole trick.<br /><span class="accent">Boot one now.</span></h2>
-    <p>Every byte of it runs on your machine, in this tab. Close it and it is gone, unless you snapshot it.</p>
-    <div class="hero-actions">
-      <a class="btn primary lg" href="./">Open voidbox</a>
-      <a class="btn ghost lg" href="https://github.com/aaryanparveen/voidbox" target="_blank" rel="noopener">Read the source</a>
-    </div>
-  </section>
-
-  <footer class="foot">
-    <span>voidbox · GPL-3.0</span>
-    <span>Built on <a href="https://github.com/copy/v86" target="_blank" rel="noopener">v86</a>, xterm.js and CodeMirror</span>
+  <footer class="statusbar d-status">
+    <div class="sb-left"><span class="sb-item strong"><span class="vm-led ready"></span>sandbox<span class="sb-dim">Linux 6.8 · 128 MB</span></span><span class="sb-item" id="sb-chapter"></span></div>
+    <div class="sb-right"><span class="sb-item"><kbd>↑</kbd><kbd>↓</kbd> chapters</span><span class="sb-item">GPL-3.0</span></div>
   </footer>
 
   <script type="module" src="/src/demo/demo.ts"></script>
