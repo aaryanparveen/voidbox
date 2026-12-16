@@ -1,260 +1,170 @@
-import { EditorView, basicSetup } from 'codemirror';
-import { EditorState, Compartment } from '@codemirror/state';
-import { keymap } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
+import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor, rectangularSelection, crosshairCursor, highlightSpecialChars } from '@codemirror/view';
+import { EditorState, Compartment, type Extension } from '@codemirror/state';
+import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { HighlightStyle, syntaxHighlighting, indentOnInput, bracketMatching, foldGutter, foldKeymap, StreamLanguage, LanguageSupport } from '@codemirror/language';
+import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
+import { autocompletion, completionKeymap, closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
+import { tags as t } from '@lezer/highlight';
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
 import { html } from '@codemirror/lang-html';
 import { css } from '@codemirror/lang-css';
 import { json } from '@codemirror/lang-json';
 import { markdown } from '@codemirror/lang-markdown';
+import { shell } from '@codemirror/legacy-modes/mode/shell';
+import { lua } from '@codemirror/legacy-modes/mode/lua';
+import { c, cpp } from '@codemirror/legacy-modes/mode/clike';
+import { yaml } from '@codemirror/legacy-modes/mode/yaml';
+import { toml } from '@codemirror/legacy-modes/mode/toml';
+import { dockerFile } from '@codemirror/legacy-modes/mode/dockerfile';
+import { diff } from '@codemirror/legacy-modes/mode/diff';
+import { properties } from '@codemirror/legacy-modes/mode/properties';
 
-const boldTypoTheme = EditorView.theme(
+const chrome = EditorView.theme(
   {
-    '&': {
-      backgroundColor: '#0F0F0F',
-      color: '#FAFAFA',
-      fontSize: '14px',
-      fontFamily: '"JetBrains Mono", "Fira Code", monospace',
-    },
-    '&.cm-focused': {
-      outline: 'none',
-    },
-    '.cm-content': {
-      caretColor: '#FF3D00',
-      lineHeight: '1.6',
-      padding: '12px 0',
-    },
-    '.cm-cursor, .cm-dropCursor': {
-      borderLeftColor: '#FF3D00',
-      borderLeftWidth: '2px',
-    },
-    '.cm-activeLine': {
-      backgroundColor: '#FFFFFF06',
-    },
-    '.cm-selectionBackground, ::selection': {
-      backgroundColor: '#FF3D0018 !important',
-    },
-    '.cm-gutters': {
-      backgroundColor: '#0A0A0A',
-      color: '#737373',
-      border: 'none',
-      borderRight: '1px solid #262626',
-      minWidth: '48px',
-    },
-    '.cm-activeLineGutter': {
-      backgroundColor: 'transparent',
-      color: '#FAFAFA',
-    },
-    '.cm-lineNumbers .cm-gutterElement': {
-      padding: '0 12px 0 16px',
-      fontFamily: '"JetBrains Mono", monospace',
-      fontSize: '12px',
-      letterSpacing: '0.05em',
-    },
-    '.cm-foldGutter': {
-      padding: '0 4px',
-    },
-    '.cm-tooltip': {
-      backgroundColor: '#1A1A1A',
-      border: '1px solid #262626',
-      borderRadius: '0',
-      boxShadow: 'none',
-      color: '#FAFAFA',
-    },
-    '.cm-tooltip-autocomplete': {
-      '& > ul > li': {
-        padding: '4px 12px',
-      },
-      '& > ul > li[aria-selected]': {
-        backgroundColor: '#FF3D0015',
-        color: '#FF3D00',
-      },
-    },
-    '.cm-panels': {
-      backgroundColor: '#0A0A0A',
-      borderTop: '1px solid #262626',
-    },
-    '.cm-searchMatch': {
-      backgroundColor: '#FF3D0025',
-      outline: '1px solid #FF3D0050',
-    },
-    '.cm-searchMatch.cm-searchMatch-selected': {
-      backgroundColor: '#FF3D0040',
-    },
-    '.cm-selectionMatch': {
-      backgroundColor: '#FF3D0012',
-    },
-    '.cm-matchingBracket': {
-      backgroundColor: '#FF3D0020',
-      outline: '1px solid #FF3D0040',
-      color: '#FF3D00',
-    },
-    '.cm-scroller': {
-      overflow: 'auto',
-      scrollbarWidth: 'thin',
-      scrollbarColor: '#FF3D00 #0A0A0A',
-    },
-    '.cm-scroller::-webkit-scrollbar': {
-      width: '10px',
-      height: '10px',
-    },
-    '.cm-scroller::-webkit-scrollbar-track': {
-      backgroundColor: '#0A0A0A',
-    },
-    '.cm-scroller::-webkit-scrollbar-thumb': {
-      background: 'linear-gradient(180deg, #FF3D00 0%, #FF6A3D 100%)',
-      border: '2px solid #0A0A0A',
-      borderRadius: '999px',
-    },
-    '.cm-scroller::-webkit-scrollbar-thumb:hover': {
-      background: 'linear-gradient(180deg, #FF6A3D 0%, #FF3D00 100%)',
-    },
-    '.cm-scroller::-webkit-scrollbar-corner': {
-      backgroundColor: '#0A0A0A',
-    },
+    '&': { height: '100%', backgroundColor: 'var(--editor-bg)', color: 'var(--text)', fontSize: 'var(--editor-font-size, 13px)' },
+    '&.cm-focused': { outline: 'none' },
+    '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.65' },
+    '.cm-content': { caretColor: 'var(--accent)', padding: '10px 0 40vh' },
+    '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--accent)', borderLeftWidth: '2px' },
+    '.cm-activeLine': { backgroundColor: 'rgba(255,255,255,0.025)' },
+    '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': { backgroundColor: 'rgba(255,74,28,0.22) !important' },
+    '.cm-gutters': { backgroundColor: 'var(--editor-bg)', color: 'var(--text-faint)', border: 'none', paddingLeft: '6px' },
+    '.cm-lineNumbers .cm-gutterElement': { padding: '0 14px 0 8px', minWidth: '36px', fontSize: '12px' },
+    '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--text-muted)' },
+    '.cm-foldGutter .cm-gutterElement': { color: 'var(--text-faint)', padding: '0 4px' },
+    '.cm-foldPlaceholder': { background: 'var(--surface-3)', border: 'none', color: 'var(--text-muted)', padding: '0 6px', borderRadius: '4px' },
+    '.cm-matchingBracket, &.cm-focused .cm-matchingBracket': { backgroundColor: 'rgba(255,255,255,0.08)', outline: '1px solid rgba(255,255,255,0.18)', borderRadius: '2px' },
+    '.cm-selectionMatch': { backgroundColor: 'rgba(255,255,255,0.07)' },
+    '.cm-searchMatch': { backgroundColor: 'rgba(245,196,81,0.18)', outline: '1px solid rgba(245,196,81,0.4)' },
+    '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: 'rgba(255,74,28,0.3)' },
+    '.cm-tooltip': { backgroundColor: 'var(--surface-2)', border: '1px solid var(--border-strong)', borderRadius: '8px', boxShadow: 'var(--shadow-lg)', overflow: 'hidden' },
+    '.cm-tooltip-autocomplete > ul': { fontFamily: 'var(--font-mono)', fontSize: '12px', maxHeight: '240px' },
+    '.cm-tooltip-autocomplete > ul > li': { padding: '3px 10px' },
+    '.cm-tooltip-autocomplete > ul > li[aria-selected]': { backgroundColor: 'var(--accent-soft)', color: 'var(--text)' },
+    '.cm-panels': { backgroundColor: 'var(--surface-1)', color: 'var(--text)' },
+    '.cm-panels.cm-panels-bottom': { borderTop: '1px solid var(--border)' },
+    '.cm-panel.cm-search': { padding: '8px 12px', fontFamily: 'var(--font-ui)', fontSize: '12px' },
+    '.cm-panel.cm-search input, .cm-panel.cm-search button': { fontFamily: 'var(--font-ui)', fontSize: '12px' },
+    '.cm-textfield': { background: 'var(--surface-2)', border: '1px solid var(--border-strong)', borderRadius: '6px', color: 'var(--text)', padding: '4px 8px' },
+    '.cm-button': { background: 'var(--surface-3)', backgroundImage: 'none', border: '1px solid var(--border-strong)', borderRadius: '6px', color: 'var(--text)', padding: '4px 10px' },
   },
-  { dark: true }
+  { dark: true },
 );
 
-const syntaxTheme = EditorView.theme({
-  '.cm-keyword': { color: '#FF3D00' },
-  '.cm-string': { color: '#4ADE80' },
-  '.cm-number': { color: '#FACC15' },
-  '.cm-comment': { color: '#737373', fontStyle: 'italic' },
-  '.cm-function': { color: '#60A5FA' },
-  '.cm-property': { color: '#FAFAFA' },
-  '.cm-operator': { color: '#FF3D00' },
-  '.cm-punctuation': { color: '#737373' },
-  '.cm-typeName': { color: '#C084FC' },
-  '.cm-tag': { color: '#FF3D00' },
-  '.cm-attributeName': { color: '#FACC15' },
-  '.cm-attributeValue': { color: '#4ADE80' },
-  '.cm-heading': { color: '#60A5FA', fontWeight: '700' },
-  '.cm-link': { color: '#4ADE80', textDecoration: 'underline' },
-  '.cm-url': { color: '#4ADE80' },
-  '.cm-strong': { color: '#FAFAFA', fontWeight: '700' },
-  '.cm-emphasis': { color: '#FAFAFA', fontStyle: 'italic' },
-  '.cm-quote': { color: '#737373', fontStyle: 'italic' },
-  '.cm-monospace': { color: '#FACC15' },
-}, { dark: true });
+const highlight = HighlightStyle.define([
+  { tag: [t.keyword, t.controlKeyword, t.moduleKeyword, t.operatorKeyword], color: '#ff7a59' },
+  { tag: [t.definitionKeyword, t.modifier], color: '#ff7a59' },
+  { tag: [t.string, t.special(t.string), t.regexp], color: '#a5d6a7' },
+  { tag: [t.number, t.bool, t.null, t.atom], color: '#f5c451' },
+  { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: '#62626b', fontStyle: 'italic' },
+  { tag: [t.function(t.variableName), t.function(t.propertyName)], color: '#7cb7ff' },
+  { tag: [t.definition(t.variableName), t.definition(t.function(t.variableName))], color: '#e8e8ea' },
+  { tag: [t.typeName, t.className, t.namespace], color: '#c9a2ff' },
+  { tag: [t.propertyName, t.attributeName], color: '#9fd8e6' },
+  { tag: [t.variableName], color: '#e8e8ea' },
+  { tag: [t.tagName], color: '#ff8f73' },
+  { tag: [t.operator, t.punctuation, t.bracket, t.separator], color: '#9a9aa2' },
+  { tag: [t.heading], color: '#ffffff', fontWeight: '700' },
+  { tag: [t.strong], fontWeight: '700' },
+  { tag: [t.emphasis], fontStyle: 'italic' },
+  { tag: [t.link, t.url], color: '#7cb7ff', textDecoration: 'underline' },
+  { tag: [t.monospace], color: '#f5c451' },
+  { tag: [t.quote], color: '#8c8c95', fontStyle: 'italic' },
+  { tag: [t.meta, t.processingInstruction], color: '#9a9aa2' },
+  { tag: [t.inserted], color: '#86efac' },
+  { tag: [t.deleted], color: '#ff8a78' },
+  { tag: [t.invalid], color: '#ff6b57' },
+]);
 
-const languageCompartment = new Compartment();
+function legacy(mode: Parameters<typeof StreamLanguage.define>[0]): LanguageSupport {
+  return new LanguageSupport(StreamLanguage.define(mode));
+}
 
-function getLanguageExtension(filename: string) {
-  const normalizedName = filename.trim().toLowerCase();
-  const ext = normalizedName.split('.').pop() || '';
-
-  if (normalizedName === 'readme' || normalizedName.startsWith('readme.')) {
-    return markdown();
-  }
-
+export function languageFor(filename: string): { ext: Extension; name: string } {
+  const lower = filename.toLowerCase();
+  const ext = lower.includes('.') ? lower.split('.').pop()! : '';
+  if (lower === 'dockerfile') return { ext: legacy(dockerFile), name: 'Dockerfile' };
+  if (lower === 'makefile') return { ext: legacy(shell), name: 'Makefile' };
+  if (lower.startsWith('readme')) return { ext: markdown(), name: 'Markdown' };
+  if (['.profile', '.bashrc', '.ashrc', '.zshrc'].includes(lower)) return { ext: legacy(shell), name: 'Shell' };
   switch (ext) {
-    case 'md': case 'markdown': case 'mdx':
-      return markdown();
-    case 'js': case 'mjs': case 'cjs':
-      return javascript();
-    case 'ts': case 'mts': case 'cts':
-      return javascript({ typescript: true });
-    case 'jsx':
-      return javascript({ jsx: true });
-    case 'tsx':
-      return javascript({ jsx: true, typescript: true });
-    case 'py': case 'pyw':
-      return python();
-    case 'html': case 'htm': case 'svelte': case 'vue':
-      return html();
-    case 'css': case 'scss': case 'less':
-      return css();
-    case 'json': case 'jsonc':
-      return json();
-    default:
-      return javascript();
+    case 'md': case 'markdown': case 'mdx': return { ext: markdown(), name: 'Markdown' };
+    case 'js': case 'mjs': case 'cjs': return { ext: javascript(), name: 'JavaScript' };
+    case 'jsx': return { ext: javascript({ jsx: true }), name: 'JSX' };
+    case 'ts': case 'mts': case 'cts': return { ext: javascript({ typescript: true }), name: 'TypeScript' };
+    case 'tsx': return { ext: javascript({ jsx: true, typescript: true }), name: 'TSX' };
+    case 'py': case 'pyw': return { ext: python(), name: 'Python' };
+    case 'html': case 'htm': case 'svelte': case 'vue': return { ext: html(), name: 'HTML' };
+    case 'css': case 'scss': case 'less': return { ext: css(), name: 'CSS' };
+    case 'json': case 'jsonc': return { ext: json(), name: 'JSON' };
+    case 'sh': case 'bash': case 'zsh': case 'ash': return { ext: legacy(shell), name: 'Shell' };
+    case 'lua': return { ext: legacy(lua), name: 'Lua' };
+    case 'c': case 'h': return { ext: legacy(c), name: 'C' };
+    case 'cc': case 'cpp': case 'cxx': case 'hpp': return { ext: legacy(cpp), name: 'C++' };
+    case 'yaml': case 'yml': return { ext: legacy(yaml), name: 'YAML' };
+    case 'toml': return { ext: legacy(toml), name: 'TOML' };
+    case 'diff': case 'patch': return { ext: legacy(diff), name: 'Diff' };
+    case 'ini': case 'conf': case 'cfg': case 'properties': case 'env': return { ext: legacy(properties), name: 'Config' };
+    default: return { ext: [], name: 'Plain text' };
   }
 }
 
-export interface CodeEditor {
-  view: EditorView;
-  setContent: (content: string, filename?: string) => void;
-  getContent: () => string;
-  setLanguage: (filename: string) => void;
-  resize: () => void;
-  destroy: () => void;
-  onSave: (callback: (content: string) => void) => void;
-  onChange: (callback: (content: string) => void) => void;
+export interface EditorHooks {
+  onChange: () => void;
+  onSave: () => void;
+  onCursor: (line: number, col: number, sel: number) => void;
 }
 
-export function createEditor(
-  container: HTMLElement,
-  initialContent: string = '',
-  filename: string = 'untitled.js'
-): CodeEditor {
-  let saveCallback: ((content: string) => void) | null = null;
-  let changeCallback: ((content: string) => void) | null = null;
+export const wrapCompartment = new Compartment();
 
-  const saveKeymap = keymap.of([
-    {
-      key: 'Mod-s',
-      run: (view) => {
-        if (saveCallback) {
-          saveCallback(view.state.doc.toString());
-        }
-        return true;
-      },
-    },
-  ]);
-
-  const state = EditorState.create({
-    doc: initialContent,
+export function createDocState(content: string, filename: string, hooks: EditorHooks, wrap: boolean): EditorState {
+  const lang = languageFor(filename);
+  return EditorState.create({
+    doc: content,
     extensions: [
-      basicSetup,
+      lineNumbers(),
+      highlightActiveLineGutter(),
+      highlightSpecialChars(),
       history(),
-      keymap.of([...defaultKeymap, ...historyKeymap]),
-      saveKeymap,
-      languageCompartment.of(getLanguageExtension(filename)),
-      boldTypoTheme,
-      syntaxTheme,
-      EditorView.lineWrapping,
-      EditorView.updateListener.of((update) => {
-        if (update.docChanged && changeCallback) {
-          changeCallback(update.state.doc.toString());
+      foldGutter({ openText: '▾', closedText: '▸' }),
+      drawSelection(),
+      dropCursor(),
+      EditorState.allowMultipleSelections.of(true),
+      indentOnInput(),
+      syntaxHighlighting(highlight),
+      bracketMatching(),
+      closeBrackets(),
+      autocompletion({ icons: false }),
+      rectangularSelection(),
+      crosshairCursor(),
+      highlightActiveLine(),
+      highlightSelectionMatches(),
+      keymap.of([
+        { key: 'Mod-s', preventDefault: true, run: () => (hooks.onSave(), true) },
+        ...closeBracketsKeymap,
+        ...defaultKeymap,
+        ...searchKeymap,
+        ...historyKeymap,
+        ...foldKeymap,
+        ...completionKeymap,
+        indentWithTab,
+      ]),
+      lang.ext,
+      chrome,
+      wrapCompartment.of(wrap ? EditorView.lineWrapping : []),
+      EditorView.updateListener.of((u) => {
+        if (u.docChanged) hooks.onChange();
+        if (u.selectionSet || u.docChanged) {
+          const sel = u.state.selection.main;
+          const line = u.state.doc.lineAt(sel.head);
+          hooks.onCursor(line.number, sel.head - line.from + 1, Math.abs(sel.to - sel.from));
         }
       }),
     ],
   });
-
-  const view = new EditorView({
-    state,
-    parent: container,
-  });
-
-  return {
-    view,
-    setContent: (content: string, newFilename?: string) => {
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: content },
-      });
-      if (newFilename) {
-        view.dispatch({
-          effects: languageCompartment.reconfigure(getLanguageExtension(newFilename)),
-        });
-      }
-    },
-    getContent: () => view.state.doc.toString(),
-    setLanguage: (fname: string) => {
-      view.dispatch({
-        effects: languageCompartment.reconfigure(getLanguageExtension(fname)),
-      });
-    },
-    resize: () => view.requestMeasure(),
-    destroy: () => view.destroy(),
-    onSave: (callback: (content: string) => void) => {
-      saveCallback = callback;
-    },
-    onChange: (callback: (content: string) => void) => {
-      changeCallback = callback;
-    },
-  };
 }
 
-
+export function createView(parent: HTMLElement, state: EditorState): EditorView {
+  return new EditorView({ state, parent });
+}
