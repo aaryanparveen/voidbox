@@ -1,15 +1,14 @@
 # VOIDBOX
 
-VOIDBOX is a (currently) Linux VM that runs entirely in your browser. There's no backend, no server, no sign-up. On opening, Linux environment boots up in a few seconds in the browser memory itself using WASM, and you get a terminal, a code editor, a file browser, and the ability to pull in GitHub repos (soon), all in one tab. Everything stays in your browser. When you close the tab, it's gone, unless you snapshot it.
-Based on Google V8 Just in time compiler and v86.
+VOIDBOX is a Linux VM that runs entirely in your browser. There's no backend, no server, no sign-up. Open the page and a real x86 Linux kernel boots in a few seconds inside the tab, using v86 compiled to WebAssembly. You get a terminal, a tabbed code editor, a file explorer, GitHub import, snapshots, and HTTP networking through your own browser. Everything stays in your browser.
 
 ![Main](assets/main.png)
+
+Want the guided tour? Open `/demo.html` (the "How it works" link in the app) for a scroll-through explainer of everything below.
 
 ---
 
 ## Running it
-
-Clone the repo, install dependencies, start the dev server.
 
 ```
 git clone https://github.com/aaryanparveen/voidbox.git
@@ -18,66 +17,47 @@ npm install
 npm run dev
 ```
 
-The VM boots in a few seconds. For a production build, `npm run build` gives you static files you can throw on any hosting.
+`npm run build` gives you static files in `dist/` you can put on any static host. The v86 runtime comes from the pinned `v86` npm package, and the BIOS and Linux images live in `public/v86`.
 
 ---
 
-## How the VM works
+## Images
 
-Under the hood this uses v86, which is an x86 emulator compiled to WebAssembly. It runs a real Linux kernel. The screen is completely disabled, everything goes through a serial console, which is how the terminal and all the automation talk to the VM.
+| Image | Kernel | Size | Notes |
+| --- | --- | --- | --- |
+| Buildroot 6.8 (default) | Linux 6.8 | 10 MB | virtio networking, 9p shared folder, busybox 1.36, lua |
+| Buildroot 2.6 | Linux 2.6.34 | 5.4 MB | the original tiny image, no PCI so no networking |
+| Custom | any | any | ISO or bzImage from a CORS-enabled URL, must use a serial console |
 
-When you load the page, the app creates a v86 instance configured with a bzImage, BIOS files, and a network relay (soon). The lifecycle manager tracks the VM through idle, booting, and running states, and handles things like capping how many VMs you can have at once and killing idle ones after a timeout.
+Pick one in **New VM**, along with memory, networking and whether to keep the workspace. You can run up to four VMs side by side.
 
-Once the VM is up, the app auto-logs in.
-
-![the boot sequence](assets/boot.png)
-
----
-
-## The terminal
-
-The terminal is xterm.js wired to the VM's serial port. There's a WebGL renderer that kicks in when the browser supports it.
-
-The interesting part is what happens underneath. The terminal bridge has a command capture mode where the app can programmatically run commands inside the VM and get the output back. It wraps each command in sentinel markers, waits for the markers to appear in the output, and extracts everything in between. It queues these up and only runs them when you're not actively typing, so it doesn't interfere with whatever you're doing.
-
-This is how basically everything works: reading files, writing files, checking if a path exists, listing directories, running setup scripts after an import. It all goes through this serial command queue. It sounds fragile (and it is) but it works.
-
-![terminal in action](assets/terminal.png)
+![Boot](assets/boot.png)
 
 ---
 
-## Editing files
+## How it works
 
-The code editor is CodeMirror. It detects the language from the file extension and switches highlighting automatically, JavaScript, TypeScript, Python, HTML, CSS, JSON. Mod+S saves, and there's an auto-save that fires after you stop typing for a bit.
+**Two serial ports.** `ttyS0` is your terminal (xterm.js). On boot voidbox logs in, mounts a tmpfs at `/workspace`, and starts a second, hidden shell on `ttyS1`. Every file operation goes over that control line, wrapped in control-character markers so the app knows exactly where each answer starts and ends, plus its exit code. Nothing is ever typed into your terminal behind your back.
 
-Writing files back to the VM is trickier than you'd think. You can't just echo arbitrary content through a shell because special characters will break everything. Instead, the app encodes the file content as hex-escaped bytes and sends it as chunked printf commands over the serial bridge. It's ugly but it handles any file content without choking on quotes, backslashes, or newlines.
+**Moving files.** On images with a virtio 9p share (Buildroot 6.8) the browser drops bytes straight into the guest: about a megabyte in half a second. Everywhere else, files are base64-encoded and streamed over `ttyS1` in acknowledged chunks and decoded with `uudecode`. voidbox probes 9p at boot and falls back to serial automatically if it misbehaves.
 
-The file explorer on the left works by running `find` inside the VM and parsing the output into a tree. You can expand folders, click files to open them in the editor, and right-click for things like rename and delete.
+**Editing.** CodeMirror with tabs, real syntax highlighting (shell, lua, C, JS/TS, Python, Markdown, YAML, TOML and more), dirty tracking, and autosave about a second after you stop typing (toggle it in Settings).
 
-You can also drag and drop files from the host into the file system.
+**Files.** Create, rename (F2), delete, drag files or whole folders onto any folder to upload them, and download any file, or any folder as `.tar.gz`.
 
-![upload](assets/upload.png)
+**Workspace persistence.** `/workspace` lives in RAM. Every two seconds voidbox asks the guest whether anything changed; if so, the folder is tarred, gzipped and saved to IndexedDB. The next boot restores it before you type. Wipe it any time from the explorer menu.
 
----
+**Snapshots.** Save the full machine (CPU, RAM, devices) under a name, restore it later as a new VM exactly where it was, export it as a `.voidbox` file, and import it on another machine.
 
-## GitHub import
+**GitHub import.** Paste `owner/repo` or any GitHub URL, including `/tree/branch/subdir`. One API call fetches the file list, file contents come from raw.githubusercontent.com (no rate limit), and everything lands in the VM as a single tarball. README setup commands are offered as suggestions to paste, never run automatically. Add a token in Settings for private repos or a higher API limit.
 
-There's an input field in the header where you paste a GitHub URL. Hit import and it pulls the repo contents through the GitHub API and writes every file into the VM filesystem using the serial bridge.
+**Networking.** The guest's network card is wired to v86's fetch backend: DHCP and DNS are answered locally and HTTP requests become `fetch()` calls from the page. That means plain HTTP to CORS-enabled sites, with no relay server in between.
 
-After import, the app parses the README looking for shell code blocks that look like setup instructions. It uses some rough heuristics to figure out which sections are install or build steps and can extract those commands for you. (currently broken, mainly due to lack of internet access)
-
-Keep in mind currently, too many requests from the same IP might get you rate-limited by the Github API.
-
----
-
-## Snapshots and storage
-
-You can save a full snapshot of the VM state, memory, CPU, everything, and restore it later. It all lives in IndexedDB in your browser. There's also session tracking, a cache for downloaded assets, and a place for user preferences.
-
-The snapshots are the main thing. You can boot a VM, set it up how you like, snapshot it, and next time you open the page you're right back where you were instead of waiting for a fresh boot.
+![How it works](assets/demo.png)
 
 ---
 
 ## Todo
-Networking from the VM through the sandbox through WASI/JSPI/WASMEdge/whatever I'm able to get working.
-OPFS Integration for a host folder to mount for larger projects.
+
+- OPFS-backed folders for projects bigger than RAM.
+- A WISP or relay option for full TCP networking.
