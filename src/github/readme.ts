@@ -11,6 +11,12 @@ const USEFUL = [
   /^(chmod|mkdir|cp|ln|cat|ls|export)\s/,
 ];
 
+const CONTROL = /[\x00-\x1f\x7f-\x9f]/;
+
+export function stripControl(s: string): string {
+  return s.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+}
+
 const SKIP = [/^(git clone|cd |sudo |brew |apt|apk |choco |winget |curl .*\|\s*(sh|bash)|wget .*\|\s*(sh|bash))/, /^#/, /^\/\//];
 
 export function suggestCommands(markdown: string, max = 8): string[] {
@@ -32,7 +38,7 @@ export function suggestCommands(markdown: string, max = 8): string[] {
     }
     if (!inBlock || !SHELL_LANGS.has(lang)) continue;
     let cmd = line.trim().replace(/^\$\s+/, '').replace(/^>\s+/, '');
-    if (!cmd || cmd.endsWith('\\')) continue;
+    if (!cmd || cmd.endsWith('\\') || CONTROL.test(cmd)) continue;
     if (SKIP.some((r) => r.test(cmd))) continue;
     if (!USEFUL.some((r) => r.test(cmd))) continue;
     cmd = cmd.replace(/\s+#.*$/, '');

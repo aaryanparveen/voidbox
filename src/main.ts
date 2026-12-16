@@ -15,7 +15,7 @@ import { newVmDialog, snapshotsDialog, settingsDialog, importHintsDialog, type L
 import { isProbablyText, formatBytes } from './fs/b64';
 import type { TarEntry } from './fs/tar';
 import { parseRepo, fetchRepo } from './github/import';
-import { suggestCommands } from './github/readme';
+import { suggestCommands, stripControl } from './github/readme';
 
 const MAX_VMS = 4;
 const MAX_OPEN = 5 * 1024 * 1024;
@@ -56,11 +56,18 @@ const explorer = new FileExplorer($('#file-tree'), {
   upload: (dir) => void uploadPicker(dir),
   dropFiles: (dir, dt) => void uploadDropped(dir, dt),
   cdHere: (dir) => {
-    if (!active) return;
-    active.term.send(`cd ${q(dir)}\n`);
-    active.term.focus();
+    if (active) cdTerminal(active, dir);
   },
 });
+
+function cdTerminal(s: VMSession, dir: string, then = ''): void {
+  if (/[\x00-\x1f\x7f-\x9f]/.test(dir)) {
+    toast('That path contains control characters, so it was not typed into the terminal', 'error');
+    return;
+  }
+  s.term.send(`cd ${q(dir)}${then ? ` && ${stripControl(then)}` : '\n'}`);
+  s.term.focus();
+}
 
 function ws(s: VMSession | null = active): Workspace | null {
   if (!s || !s.ready) return null;
@@ -471,8 +478,8 @@ async function runImport(value: string): Promise<void> {
     toast(`${label} is in ${relPath(dest)}`, 'info', {
       duration: 9000,
       action: cmds.length
-        ? { label: `${cmds.length} setup hints`, onClick: () => importHintsDialog(label, cmds, (c) => { s.term.send(`cd ${q(dest)} && ${c}`); s.term.focus(); }) }
-        : { label: 'Open in terminal', onClick: () => { s.term.send(`cd ${q(dest)}\n`); s.term.focus(); } },
+        ? { label: `${cmds.length} setup hints`, onClick: () => importHintsDialog(label, cmds, (c) => cdTerminal(s, dest, c)) }
+        : { label: 'Open in terminal', onClick: () => cdTerminal(s, dest) },
     });
     ($('#import-input') as HTMLInputElement).value = '';
   } catch (e) {
