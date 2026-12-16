@@ -74,12 +74,24 @@ export class ControlChannel {
     }
   }
 
-  useSharedFolder(mount: string | null): void {
-    this.shared = mount;
-  }
-
   get fastTransfer(): boolean {
     return this.shared !== null;
+  }
+
+  async enableSharedFolder(mount: string): Promise<boolean> {
+    this.shared = mount;
+    try {
+      const [host, guest] = this.sharedName();
+      await this.emulator.create_file(host, new TextEncoder().encode('vbx-in'));
+      const back = await this.exec(`cat ${q(guest)}; rm -f ${q(guest)}`, 8000);
+      const out = new TextDecoder().decode(await this.readShared('printf vbx-out', 8000));
+      if (back !== 'vbx-in' || out !== 'vbx-out') throw new Error('9p probe mismatch');
+      return true;
+    } catch (e) {
+      console.warn('voidbox: 9p share unusable, using serial transfers', e);
+      this.shared = null;
+      return false;
+    }
   }
 
   private sharedName(): [string, string] {
@@ -87,39 +99,55 @@ export class ControlChannel {
     return [`/${name}`, `${this.shared}/${name}`];
   }
 
-  async writeFile(path: string, data: Uint8Array, onProgress?: (done: number, total: number) => void): Promise<void> {
-    if (this.shared && data.length > 0) {
-      const [host, guest] = this.sharedName();
-      await this.emulator.create_file(host, data);
-      await this.exec(`cat ${q(guest)} > ${q(path)} && rm -f ${q(guest)} || { rm -f ${q(guest)}; false; }`, 120000);
-      onProgress?.(data.length, data.length);
-      return;
+  private async withFallback<T>(fast: () => Promise<T>, slow: () => Promise<T>): Promise<T> {
+    if (!this.shared) return slow();
+    try {
+      return await fast();
+    } catch (fastErr) {
+      const result = await slow();
+      console.warn('voidbox: 9p transfer failed, switching to serial', fastErr);
+      this.shared = null;
+      return result;
     }
+  }
+
+  async writeFile(path: string, data: Uint8Array, onProgress?: (done: number, total: number) => void): Promise<void> {
     if (data.length === 0) {
       await this.exec(`: > ${q(path)}`);
       onProgress?.(0, 0);
       return;
     }
-    for (let i = 0; i < data.length; i += WRITE_CHUNK) {
-      const b64 = bytesToBase64(data.subarray(i, i + WRITE_CHUNK));
-      const op = i === 0 ? '>' : '>>';
-      await this.exec(`printf '%s\\n' 'begin-base64 644 -' '${b64}' '====' | uudecode -o - ${op} ${q(path)}`);
-      onProgress?.(Math.min(i + WRITE_CHUNK, data.length), data.length);
-    }
+    await this.withFallback(
+      async () => {
+        const [host, guest] = this.sharedName();
+        await this.emulator.create_file(host, data);
+        await this.exec(`cat ${q(guest)} > ${q(path)} && rm -f ${q(guest)} || { rm -f ${q(guest)}; false; }`, 120000);
+        onProgress?.(data.length, data.length);
+      },
+      async () => {
+        for (let i = 0; i < data.length; i += WRITE_CHUNK) {
+          const b64 = bytesToBase64(data.subarray(i, i + WRITE_CHUNK));
+          const op = i === 0 ? '>' : '>>';
+          await this.exec(`printf '%s\\n' 'begin-base64 644 -' '${b64}' '====' | uudecode -o - ${op} ${q(path)}`);
+          onProgress?.(Math.min(i + WRITE_CHUNK, data.length), data.length);
+        }
+      },
+    );
   }
 
-  async readFile(path: string, timeoutMs = 120000): Promise<Uint8Array> {
-    if (this.shared) return this.readShared(`cat ${q(path)}`, timeoutMs);
-    const r = await this.run(`uuencode -m ${q(path)} f`, timeoutMs);
-    if (r.code !== 0) throw new CommandError(r.code, decodeText(r.out));
-    return decodeUuencoded(r.out);
+  readFile(path: string, timeoutMs = 120000): Promise<Uint8Array> {
+    return this.readStream(`cat ${q(path)}`, timeoutMs);
   }
 
-  async readStream(cmd: string, timeoutMs = 300000): Promise<Uint8Array> {
-    if (this.shared) return this.readShared(cmd, timeoutMs);
-    const r = await this.run(`{ ${cmd}\n} | uuencode -m f`, timeoutMs);
-    if (r.code !== 0) throw new CommandError(r.code, decodeText(r.out));
-    return decodeUuencoded(r.out);
+  readStream(cmd: string, timeoutMs = 300000): Promise<Uint8Array> {
+    return this.withFallback(
+      () => this.readShared(cmd, timeoutMs),
+      async () => {
+        const r = await this.run(`{ ${cmd}\n} | uuencode -m f`, timeoutMs);
+        if (r.code !== 0) throw new CommandError(r.code, decodeText(r.out));
+        return decodeUuencoded(r.out);
+      },
+    );
   }
 
   private async readShared(cmd: string, timeoutMs: number): Promise<Uint8Array> {
