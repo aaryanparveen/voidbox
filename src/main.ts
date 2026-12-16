@@ -1,1018 +1,1003 @@
-import { vmManager } from './vm/lifecycle';
-import { createTerminalBridge, type TerminalBridge } from './terminal/bridge';
-import { createEditor, type CodeEditor } from './editor/editor';
-import {
-  parseGitHubUrl,
-  fetchRepoTree,
-  downloadFiles,
-  fetchReadme,
-} from './github/import';
-import { parseReadme } from './github/readme';
-import { parseFileTree, renderFileTree, type FileTreeCallbacks } from './ui/file-explorer';
-import { storage } from './storage/idb';
-
 import '@xterm/xterm/css/xterm.css';
+import './styles.css';
+import { VMSession, WORKSPACE, type Phase } from './vm/session';
+import { Workspace, baseName, joinPath, parentOf, relPath, type FsEntry } from './vm/workspace';
+import { CommandError, q } from './vm/control';
+import { IMAGES, DEFAULT_IMAGE_ID, findImage } from './vm/images';
+import type { VMSpec } from './vm/boot';
+import { storage, type SnapshotMeta } from './storage/idb';
+import { EditorPane, type Doc } from './ui/editor-pane';
+import { FileExplorer } from './ui/file-explorer';
+import { h, $, clear, download, pickFiles, timeAgo } from './ui/dom';
+import { icon, type IconName } from './ui/icons';
+import { toast, confirmDialog, promptDialog, contextMenu, isModalOpen } from './ui/overlay';
+import { newVmDialog, snapshotsDialog, settingsDialog, importHintsDialog, type LastSpec, type Settings } from './ui/dialogs';
+import { isProbablyText, formatBytes } from './fs/b64';
+import type { TarEntry } from './fs/tar';
+import { parseRepo, fetchRepo } from './github/import';
+import { suggestCommands } from './github/readme';
 
+const MAX_VMS = 4;
+const MAX_OPEN = 5 * 1024 * 1024;
+const MAX_PERSIST = 32 * 1024 * 1024;
 
-export interface ISOEntry {
-  id: string;
-  name: string;
-  description: string;
-  url: string;
-  size: string;
-  features: string[];
+const sessions: VMSession[] = [];
+const workspaces = new Map<string, Workspace>();
+const readyHandled = new Set<string>();
+let active: VMSession | null = null;
+let settings: Settings = { autosave: true, wrap: false };
+let lastSpec: LastSpec = { imageId: DEFAULT_IMAGE_ID, memoryMB: 128, network: true, keepWorkspace: true };
+let cursor = { line: 1, col: 1, sel: 0 };
+let importAbort: AbortController | null = null;
+const sync = { saving: false, savedAt: 0, bytes: 0, pending: null as ReturnType<typeof setTimeout> | null, error: '', tooBig: false };
+const autosaveTimers = new Map<Doc, ReturnType<typeof setTimeout>>();
+
+const editor = new EditorPane(
+  { tabs: $('#tabs'), crumb: $('#crumb'), host: $('#editor-host'), empty: $('#editor-empty'), binary: $('#editor-binary') },
+  {
+    onSave: (doc) => void saveDoc(doc),
+    onDownload: (doc) => void downloadPath(doc.vmId, doc.path, false),
+    onReload: (doc) => void reloadDoc(doc),
+    onChange: (doc) => scheduleAutosave(doc),
+    onActive: () => renderStatus(),
+    onCursor: (line, col, sel) => {
+      cursor = { line, col, sel };
+      renderStatus();
+    },
+  },
+);
+
+const explorer = new FileExplorer($('#file-tree'), {
+  open: (path) => void openFile(path),
+  create: (dir, name, isDir) => createEntry(dir, name, isDir),
+  rename: (from, to) => renameEntry(from, to),
+  remove: (path, isDir) => void removeEntry(path, isDir),
+  download: (path, isDir) => active && void downloadPath(active.id, path, isDir),
+  upload: (dir) => void uploadPicker(dir),
+  dropFiles: (dir, dt) => void uploadDropped(dir, dt),
+  cdHere: (dir) => {
+    if (!active) return;
+    active.term.send(`cd ${q(dir)}\n`);
+    active.term.focus();
+  },
+});
+
+function ws(s: VMSession | null = active): Workspace | null {
+  if (!s || !s.ready) return null;
+  let w = workspaces.get(s.id);
+  if (!w) {
+    w = new Workspace(s);
+    workspaces.set(s.id, w);
+  }
+  return w;
 }
 
-const ISO_CATALOG: ISOEntry[] = [
-  {
-    id: 'buildroot',
-    name: 'Buildroot',
-    description: 'Minimal Linux - fastest boot, tiny footprint',
-    url: '/v86/linux.iso',
-    size: '5.4 MB',
-    features: ['BusyBox', 'sh', 'lua', '~3s boot'],
-  },
-  {
-    id: 'alpine',
-    name: 'Alpine Linux',
-    description: 'Lightweight Linux with apk package manager',
-    url: 'https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86/alpine-virt-3.20.6-x86.iso',
-    size: '~60 MB',
-    features: ['Python', 'Node.js', 'apk', 'musl'],
-  },
-  {
-    id: 'archlinux32',
-    name: 'Arch Linux 32',
-    description: 'Rolling release - pacman package manager',
-    url: 'https://mirror.archlinux32.org/archisos/archlinux32-2024.10.01-i686.iso',
-    size: '~700 MB',
-    features: ['pacman', 'systemd', 'Python', 'full userland'],
-  },
-  {
-    id: 'freebsd',
-    name: 'FreeBSD',
-    description: 'BSD Unix - stable, mature, different',
-    url: 'https://copy.sh/v86/images/freebsd/freebsd13.img',
-    size: '~250 MB',
-    features: ['pkg', 'ZFS', 'jails', 'BSD userland'],
-  },
-  {
-    id: 'custom',
-    name: 'Custom ISO',
-    description: 'Boot any x86 ISO from a URL',
-    url: '',
-    size: '-',
-    features: ['BYO image'],
-  },
-];
-
-let selectedISO: ISOEntry = ISO_CATALOG[0];
-
-
-let activeVMId: string | null = null;
-
-const vmBridges: Map<string, TerminalBridge> = new Map();
-
-let codeEditor: CodeEditor | null = null;
-let currentFilePath: string | null = null;
-let bootStartTime = 0;
-let unsavedChanges = false;
-let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
-
-
-function activeBridge(): TerminalBridge | null {
-  if (!activeVMId) return null;
-  return vmBridges.get(activeVMId) || null;
+function sessionById(id: string): VMSession | undefined {
+  return sessions.find((s) => s.id === id);
 }
 
+function errText(e: unknown): string {
+  if (e instanceof CommandError) return e.message;
+  return e instanceof Error ? e.message : String(e);
+}
 
-async function bootNewVM() {
-  const bootOverlay = document.getElementById('boot-overlay')!;
-  const termContainer = document.getElementById('terminal-container')!;
-  const bootTimer = document.getElementById('boot-timer')!;
-
-  bootOverlay.classList.remove('hidden');
-  updateStatus('Initializing...');
-  bootStartTime = performance.now();
-
-  const timerInterval = setInterval(() => {
-    const elapsed = ((performance.now() - bootStartTime) / 1000).toFixed(1);
-    bootTimer.textContent = `${elapsed}s`;
-  }, 100);
-
-  const bootConfig: Partial<import('./types').VMConfig> = {};
-  if (selectedISO.id === 'freebsd') {
-    bootConfig.bootMode = 'iso';
-    bootConfig.imageUrl = selectedISO.url;
-  } else if (selectedISO.url && selectedISO.id !== 'buildroot') {
-    bootConfig.bootMode = 'iso';
-    bootConfig.imageUrl = selectedISO.url;
+function nextName(): string {
+  for (let i = 1; ; i++) {
+    const n = i === 1 ? 'sandbox' : `sandbox-${i}`;
+    if (!sessions.some((s) => s.name === n)) return n;
   }
+}
 
-  const instance = vmManager.createInstance(bootConfig);
-  const newVMId = instance.id;
-
-  if (activeVMId) {
-    const oldBridge = vmBridges.get(activeVMId);
-    if (oldBridge) oldBridge.element.style.display = 'none';
+function bootSession(spec: VMSpec, state?: ArrayBuffer): VMSession | null {
+  if (sessions.length >= MAX_VMS) {
+    toast(`You can run up to ${MAX_VMS} VMs at once. Remove one first.`, 'error');
+    return null;
   }
+  const s = new VMSession(spec, $('#terminals'));
+  sessions.push(s);
+  s.on(onSessionUpdate);
+  s.start(state);
+  activate(s);
+  return s;
+}
 
-  activeVMId = newVMId;
-
-  const bridge = createTerminalBridge(termContainer, 0);
-  vmBridges.set(newVMId, bridge);
-
-  updateTerminalLabel(newVMId);
-
-  vmManager.on(newVMId, (event) => {
-    if (activeVMId !== newVMId) return;
-    switch (event.type) {
-      case 'boot-progress':
-        updateStatus(event.data);
-        updateBootStep(event.data);
-        break;
-      case 'state-change':
-        if (event.data === 'running') {
-          clearInterval(timerInterval);
-          const bootMs = Math.round(performance.now() - bootStartTime);
-          updateStatus(`Running - booted in ${bootMs}ms`);
-          setTimeout(() => {
-            bootOverlay.classList.add('hidden');
-            activeBridge()?.terminal.focus();
-            activeBridge()?.resize();
-          }, 400);
-        }
-        updateVMList();
-        break;
-      case 'error':
-        clearInterval(timerInterval);
-        updateStatus(`Error: ${event.data}`);
-        const spinner = bootOverlay.querySelector('.boot-spinner');
-        if (spinner) spinner.classList.add('error');
-        break;
+function onSessionUpdate(s: VMSession): void {
+  if (s.phase === 'ready') {
+    const key = `${s.id}:${s.readyAt}`;
+    if (!readyHandled.has(key)) {
+      readyHandled.add(key);
+      void onReady(s);
     }
-  });
+  }
+  if (s.phase !== 'ready') workspaces.delete(s.id);
+  renderVMList();
+  if (s === active) {
+    renderBoot();
+    renderTermHead();
+    renderStatus();
+    if (s.phase !== 'ready') explorer.setStatus('loading');
+  }
+}
 
-  try {
-    await vmManager.boot(newVMId);
-
-    const vmInstance = vmManager.getInstance(newVMId);
-    if (vmInstance.emulator) {
-      bridge.connectEmulator(vmInstance.emulator);
+async function onReady(s: VMSession): Promise<void> {
+  const w = ws(s);
+  if (!w) return;
+  if (!s.fromSnapshot && s.spec.restoreWorkspace) {
+    const rec = await storage.loadWorkspace().catch(() => null);
+    if (rec && rec.bytes > 0) {
+      const t = toast('Restoring workspace', 'progress', { detail: formatBytes(rec.bytes) });
+      try {
+        await w.extractArchive(WORKSPACE, new Uint8Array(await rec.data.arrayBuffer()), (d, tot) => t.update('Restoring workspace', d / tot));
+        await w.changed();
+        t.done(`Restored workspace (${formatBytes(rec.bytes)}, saved ${timeAgo(rec.savedAt)})`);
+        sync.savedAt = rec.savedAt;
+        sync.bytes = rec.bytes;
+      } catch (e) {
+        t.done(`Could not restore workspace: ${errText(e)}`, 'error');
+      }
+    } else {
+      await w.changed().catch(() => {});
     }
+  } else {
+    await w.changed().catch(() => {});
+  }
+  if (s === active) {
+    await refreshTree();
+    s.term.focus();
+  }
+  renderSync();
+}
 
-    updateVMList();
-    autoLoginAndScan();
-  } catch (err) {
-    console.error('Boot failed:', err);
-    clearInterval(timerInterval);
-    updateStatus(`Boot failed: ${err}`);
+function activate(s: VMSession | null): void {
+  active = s;
+  for (const x of sessions) x.term.show(x === s);
+  editor.setVM(s?.id ?? null);
+  explorer.setVM(s?.id ?? null);
+  renderVMList();
+  renderBoot();
+  renderTermHead();
+  renderStatus();
+  renderSync();
+  if (s?.ready) {
+    void refreshTree();
+    s.term.focus();
   }
 }
 
-
-function waitForShellPrompt(): Promise<void> {
-  return new Promise((resolve) => {
-    let serialBuffer = '';
-    let loginSent = false;
-    let resolved = false;
-
-    const checkByte = (byte: number) => {
-      if (resolved) return;
-      serialBuffer += String.fromCharCode(byte);
-
-      if (serialBuffer.length > 1000) {
-        serialBuffer = serialBuffer.slice(-500);
-      }
-
-      if (!loginSent && serialBuffer.includes('login:')) {
-        loginSent = true;
-        setTimeout(() => {
-          const vm = activeVMId ? vmManager.getInstance(activeVMId) : null;
-          vm?.emulator?.serial0_send('root\n');
-        }, 300);
-      }
-
-      if (loginSent && (serialBuffer.match(/[#%\$]\s*$/) || serialBuffer.includes('/root'))) {
-        resolved = true;
-        const vm = activeVMId ? vmManager.getInstance(activeVMId) : null;
-        vm?.emulator?.remove_listener('serial0-output-byte', checkByte);
-        resolve();
-      }
-    };
-
-    const vm = activeVMId ? vmManager.getInstance(activeVMId) : null;
-    vm?.emulator?.add_listener('serial0-output-byte', checkByte);
-
-    setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        const vm2 = activeVMId ? vmManager.getInstance(activeVMId) : null;
-        vm2?.emulator?.remove_listener('serial0-output-byte', checkByte);
-        resolve();
-      }
-    }, 45000);
-  });
-}
-
-async function autoLoginAndScan() {
-  const vm = activeVMId ? vmManager.getInstance(activeVMId) : null;
-  if (!vm || !vm.emulator) return;
-
-  await waitForShellPrompt();
-  await sleep(500);
-
-  const bridge = activeBridge();
-  if (!bridge) return;
-
+async function refreshTree(): Promise<void> {
+  const s = active;
+  const w = ws(s);
+  if (!w || !s) return;
   try {
-    await bridge.captureCommand('ip link set eth0 up 2>/dev/null', 3000);
-    await bridge.captureCommand(
-      'udhcpc -i eth0 -q -t 5 -n 2>/dev/null || udhcpc -i eth0 -q -t 10 -n 2>/dev/null',
-      20000
-    );
-  } catch {  }
-
-  refreshFileExplorer();
-}
-
-
-const fileTreeCallbacks: FileTreeCallbacks = {
-  onFileClick: handleFileClick,
-  onDelete: handleFileDelete,
-  onRename: handleFileRename,
-  onNewFile: handleNewFile,
-  onRefresh: () => refreshFileExplorer(),
-};
-
-async function refreshFileExplorer() {
-  const bridge = activeBridge();
-  if (!bridge || !activeVMId) return;
-
-  const fileTree = document.getElementById('file-tree');
-  if (!fileTree) return;
-
-  try {
-    const output = await bridge.captureCommand(
-      'find /root -maxdepth 3 -not -path "*/\\.*" 2>/dev/null',
-      5000
-    );
-
-    if (!output) return;
-
-    const nodes = parseFileTree(output, '/root');
-    fileTree.innerHTML = '';
-    renderFileTree(fileTree, nodes, fileTreeCallbacks);
-  } catch (err) {
-    console.error('File explorer refresh failed:', err);
+    const { entries, truncated } = await w.list();
+    if (s === active) explorer.setEntries(entries, truncated);
+  } catch (e) {
+    if (s === active) toast(`Could not list files: ${errText(e)}`, 'error');
   }
 }
 
-const TEXT_EXTS = new Set([
-  'txt', 'md', 'sh', 'bash', 'zsh', 'fish',
-  'js', 'mjs', 'cjs', 'ts', 'mts', 'cts', 'jsx', 'tsx',
-  'py', 'pyw', 'rb', 'pl', 'lua', 'go', 'rs', 'c', 'h', 'cpp', 'hpp',
-  'java', 'kt', 'swift', 'cs', 'fs', 'ex', 'exs', 'erl', 'hs',
-  'html', 'htm', 'css', 'scss', 'less', 'sass', 'svg', 'xml',
-  'json', 'jsonc', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf',
-  'env', 'gitignore', 'dockerignore', 'editorconfig',
-  'makefile', 'cmake', 'dockerfile',
-  'sql', 'graphql', 'proto', 'csv', 'tsv',
-  'r', 'R', 'jl', 'nim', 'zig', 'v', 'dart', 'vue', 'svelte',
-]);
+let polling = false;
+setInterval(async () => {
+  if (polling || document.hidden) return;
+  const s = active;
+  const w = ws(s);
+  if (!w || !s || s.control?.busy) return;
+  polling = true;
+  try {
+    if (await w.changed()) {
+      await refreshTree();
+      if (s.spec.restoreWorkspace) schedulePersist(s);
+    }
+  } catch {
+  } finally {
+    polling = false;
+  }
+}, 2000);
 
-function isLikelyTextFile(filename: string): boolean {
-  const ext = filename.split('.').pop()?.toLowerCase() || '';
-  if (TEXT_EXTS.has(ext)) return true;
-  const base = filename.toLowerCase();
-  return ['makefile', 'dockerfile', 'readme', 'license', 'changelog',
-    'authors', 'contributors', 'todo', 'rakefile', 'gemfile',
-    'procfile', 'vagrantfile'].includes(base);
+function schedulePersist(s: VMSession, delay = 1500): void {
+  if (!s.spec.restoreWorkspace) return;
+  if (sync.pending) clearTimeout(sync.pending);
+  sync.pending = setTimeout(() => void persistNow(s), delay);
+  renderSync();
 }
 
-async function handleFileClick(path: string) {
-  const bridge = activeBridge();
-  if (!bridge || !codeEditor) return;
-
-  const filename = path.split('/').pop() || path;
-
-  if (!isLikelyTextFile(filename)) {
-    try {
-      const fileInfo = await bridge.captureCommand(`file "${path}" 2>/dev/null`, 3000);
-      if (fileInfo && (fileInfo.includes('text') || fileInfo.includes('ASCII') || fileInfo.includes('script') || fileInfo.includes('empty'))) {
-      } else {
-        codeEditor.setContent(`[Binary file: ${filename}]\n\n${fileInfo || ''}`, filename);
-        updateEditorTab(filename);
-        currentFilePath = null;
-        return;
-      }
-    } catch {
-      codeEditor.setContent(`[Cannot open: ${filename}]`, filename);
-      updateEditorTab(filename);
-      currentFilePath = null;
+async function persistNow(s: VMSession): Promise<void> {
+  if (sync.pending) clearTimeout(sync.pending);
+  sync.pending = null;
+  const w = ws(s);
+  if (!w || !s.spec.restoreWorkspace) return;
+  sync.saving = true;
+  renderSync();
+  try {
+    const used = await w.usage();
+    if (used > MAX_PERSIST * 4) {
+      sync.tooBig = true;
+      sync.error = `Workspace is ${formatBytes(used)}, too large to keep`;
       return;
     }
-  }
-
-  try {
-    const content = await bridge.captureCommand(`cat "${path}" 2>/dev/null`, 5000);
-    currentFilePath = path;
-    codeEditor.setContent(content, filename);
-    updateEditorTab(filename);
-    setUnsaved(false);
-  } catch (err) {
-    console.error('Failed to read file:', err);
-  }
-}
-
-async function handleFileDelete(path: string, isDir: boolean) {
-  const bridge = activeBridge();
-  if (!bridge || !activeVMId) return;
-  try {
-    const cmd = isDir ? `rm -rf "${path}"` : `rm -f "${path}"`;
-    await bridge.captureCommand(cmd, 3000);
-    if (currentFilePath === path) {
-      currentFilePath = null;
-      codeEditor?.setContent('', 'no file open');
-      updateEditorTab('no file open');
-    }
-    refreshFileExplorer();
-  } catch (err) {
-    console.error('Delete failed:', err);
-  }
-}
-
-async function handleFileRename(oldPath: string, newName: string) {
-  const bridge = activeBridge();
-  if (!bridge || !activeVMId) return;
-  try {
-    const dir = oldPath.substring(0, oldPath.lastIndexOf('/'));
-    const newPath = `${dir}/${newName}`;
-    await bridge.captureCommand(`mv "${oldPath}" "${newPath}"`, 3000);
-    if (currentFilePath === oldPath) {
-      currentFilePath = newPath;
-      updateEditorTab(newName);
-    }
-    refreshFileExplorer();
-  } catch (err) {
-    console.error('Rename failed:', err);
-  }
-}
-
-async function handleNewFile(parentDir: string) {
-  const name = prompt('File name:');
-  const bridge = activeBridge();
-  if (!name || !bridge || !activeVMId) return;
-  try {
-    const newPath = `${parentDir}/${name}`;
-    if (name.endsWith('/')) {
-      await bridge.captureCommand(`mkdir -p "${newPath}"`, 3000);
+    const data = await w.pack();
+    if (!data) {
+      await storage.clearWorkspace();
+      sync.bytes = 0;
+    } else if (data.length > MAX_PERSIST) {
+      sync.tooBig = true;
+      sync.error = `Compressed workspace is ${formatBytes(data.length)}, over the ${formatBytes(MAX_PERSIST)} limit`;
+      return;
     } else {
-      const dir = newPath.substring(0, newPath.lastIndexOf('/'));
-      await bridge.captureCommand(`mkdir -p "${dir}" && touch "${newPath}"`, 3000);
+      const rec = await storage.saveWorkspace(data);
+      sync.bytes = rec.bytes;
     }
-    refreshFileExplorer();
-    await sleep(200);
-    if (!name.endsWith('/')) {
-      handleFileClick(newPath);
-    }
-  } catch (err) {
-    console.error('Create file failed:', err);
-  }
-}
-
-
-async function saveCurrentFile() {
-  const bridge = activeBridge();
-  if (!activeVMId || !currentFilePath || !codeEditor || !bridge) return;
-  const content = codeEditor.getContent();
-  const filename = currentFilePath.split('/').pop() || currentFilePath;
-
-  try {
-    const encoder = new TextEncoder();
-    const bytes = encoder.encode(content);
-
-    let hex = '';
-    for (const byte of bytes) {
-      hex += `\\x${byte.toString(16).padStart(2, '0')}`;
-    }
-
-    const CHUNK_SIZE = 48;
-    let first = true;
-    for (let i = 0; i < hex.length; i += CHUNK_SIZE * 4) {
-      const chunk = hex.slice(i, i + CHUNK_SIZE * 4);
-      const op = first ? '>' : '>>';
-      first = false;
-      await bridge.captureCommand(`printf '${chunk}' ${op} "${currentFilePath}"`, 5000);
-    }
-
-    setUnsaved(false);
-    const statusEl = document.getElementById('vm-status-text');
-    if (statusEl) {
-      statusEl.textContent = `Saved ${filename}`;
-      setTimeout(() => {
-        if (statusEl.textContent?.startsWith('Saved')) statusEl.textContent = 'Running';
-      }, 2000);
-    }
-  } catch (err) {
-    console.error('Save failed:', err);
-    const statusEl = document.getElementById('vm-status-text');
-    if (statusEl) statusEl.textContent = `Save failed`;
-  }
-}
-
-function triggerAutoSave() {
-  if (autoSaveTimer) clearTimeout(autoSaveTimer);
-  autoSaveTimer = setTimeout(() => {
-    if (unsavedChanges && currentFilePath) saveCurrentFile();
-  }, 1500);
-}
-
-function setUnsaved(val: boolean) {
-  unsavedChanges = val;
-  const dot = document.getElementById('unsaved-dot');
-  if (dot) dot.style.display = val ? 'inline-block' : 'none';
-  const saveBtn = document.getElementById('save-btn') as HTMLButtonElement | null;
-  if (saveBtn) saveBtn.disabled = !val;
-}
-
-
-async function handleGitHubImport() {
-  const input = document.getElementById('github-url') as HTMLInputElement;
-  const url = input.value.trim();
-  const bridge = activeBridge();
-  if (!url || !bridge) return;
-
-  const importBtn = document.getElementById('import-btn') as HTMLButtonElement;
-  const importStatus = document.getElementById('import-status')!;
-  importBtn.disabled = true;
-  importBtn.textContent = 'IMPORTING';
-
-  try {
-    const repo = parseGitHubUrl(url);
-    importStatus.textContent = `Fetching ${repo.owner}/${repo.name}...`;
-
-    const readme = await fetchReadme(repo);
-    let instructions = null;
-    if (readme) {
-      instructions = parseReadme(readme);
-      importStatus.textContent = `Detected: ${instructions.language || 'unknown'} project`;
-    }
-
-    const files = await fetchRepoTree(repo, (msg) => {
-      importStatus.textContent = msg;
-    });
-
-    const fileContents = await downloadFiles(repo, files, (done, total, file) => {
-      importStatus.textContent = `${done}/${total} - ${file.split('/').pop()}`;
-      updateProgress(done / total);
-    });
-
-    importStatus.textContent = `Writing ${fileContents.size} files to VM...`;
-
-    const dirs = new Set<string>();
-    for (const path of fileContents.keys()) {
-      const fullPath = `/root/${repo.name}/${path}`;
-      const dir = fullPath.substring(0, fullPath.lastIndexOf('/'));
-      if (dir) dirs.add(dir);
-    }
-
-    for (const dir of Array.from(dirs).sort()) {
-      await bridge.captureCommand(`mkdir -p "${dir}" 2>/dev/null`, 2000);
-    }
-
-    const CHUNK_SIZE = 48;
-    let count = 0;
-    for (const [path, content] of fileContents.entries()) {
-      const fullPath = `/root/${repo.name}/${path}`;
-      const encoder = new TextEncoder();
-      const bytes = encoder.encode(content);
-      let hex = '';
-      for (const byte of bytes) {
-        hex += `\\x${byte.toString(16).padStart(2, '0')}`;
-      }
-
-      let first = true;
-      for (let i = 0; i < hex.length; i += CHUNK_SIZE * 4) {
-        const chunk = hex.slice(i, i + CHUNK_SIZE * 4);
-        const op = first ? '>' : '>>';
-        first = false;
-        await bridge.captureCommand(`printf '${chunk}' ${op} "${fullPath}"`, 5000);
-      }
-
-      count++;
-      if (count % 3 === 0) {
-        importStatus.textContent = `Writing ${count}/${fileContents.size} files...`;
-        await sleep(5);
-      }
-    }
-
-    const vm = activeVMId ? vmManager.getInstance(activeVMId) : null;
-    vm?.emulator?.serial0_send(`cd "/root/${repo.name}" && clear\n`);
-
-    if (instructions && instructions.installCommands.length > 0) {
-      importStatus.textContent = 'Running setup...';
-      await sleep(300);
-      for (const cmd of instructions.installCommands) {
-        vm?.emulator?.serial0_send(cmd + '\n');
-        await sleep(100);
-      }
-    }
-
-    importStatus.textContent = `Imported ${repo.owner}/${repo.name}`;
-    importStatus.classList.add('success');
-
-    if (readme && codeEditor) {
-      codeEditor.setContent(readme, 'README.md');
-      updateEditorTab('README.md');
-    }
-
-    setTimeout(() => refreshFileExplorer(), 1000);
-  } catch (err) {
-    importStatus.textContent = `Failed: ${err}`;
-    importStatus.classList.add('error');
+    sync.tooBig = false;
+    sync.error = '';
+    sync.savedAt = Date.now();
+  } catch (e) {
+    sync.error = errText(e);
   } finally {
-    importBtn.disabled = false;
-    importBtn.textContent = 'IMPORT';
-    setTimeout(() => importStatus.classList.remove('success', 'error'), 5000);
+    sync.saving = false;
+    renderSync();
   }
 }
 
-
-async function handleSnapshotSave() {
-  if (!activeVMId) return;
-  const statusEl = document.getElementById('vm-status-text')!;
+async function openFile(path: string): Promise<void> {
+  const s = active;
+  const w = ws(s);
+  if (!w || !s) return;
+  const existing = editor.find(s.id, path);
+  if (existing) {
+    editor.setVM(s.id);
+    if (existing !== editor.current) editor.openText(s.id, path, editor.content(existing));
+    return;
+  }
   try {
-    statusEl.textContent = 'Saving snapshot...';
-    const state = await vmManager.snapshot(activeVMId);
-    await storage.saveSnapshot(activeVMId, state);
-    const sizeMB = (state.byteLength / 1024 / 1024).toFixed(1);
-    statusEl.textContent = `Snapshot saved (${sizeMB}MB)`;
-    setTimeout(() => { statusEl.textContent = 'Running'; }, 3000);
-  } catch (err) {
-    statusEl.textContent = `Snapshot failed: ${err}`;
+    const size = await w.size(path);
+    if (size > MAX_OPEN) {
+      const d = editor.openBinary(s.id, path, size);
+      d.language = 'Large';
+      editor.setVM(s.id);
+      return;
+    }
+    const slow = size > 64 * 1024 && !s.control?.fastTransfer ? toast(`Opening ${baseName(path)}`, 'progress', { detail: formatBytes(size) }) : null;
+    const data = await w.readFile(path);
+    slow?.close();
+    if (isProbablyText(data)) editor.openText(s.id, path, new TextDecoder().decode(data));
+    else editor.openBinary(s.id, path, data.length);
+    explorer.select(path);
+  } catch (e) {
+    toast(`Could not open ${baseName(path)}: ${errText(e)}`, 'error');
   }
 }
 
-async function handleResetVM() {
-  if (!activeVMId) return;
+async function reloadDoc(doc: Doc): Promise<void> {
+  const s = sessionById(doc.vmId);
+  const w = ws(s || null);
+  if (!w || !s) return;
+  if (doc.dirty && !(await confirmDialog({ title: 'Reload from VM?', message: 'Your unsaved edits to this file will be replaced with the version on disk.', confirm: 'Reload', danger: true }))) return;
   try {
-    vmManager.restart(activeVMId);
-    updateStatus('Restarting...');
-  } catch {
-    await vmManager.destroy(activeVMId);
-    activeVMId = null;
-    await bootNewVM();
+    const data = await w.readFile(doc.path);
+    doc.dirty = false;
+    editor.openText(s.id, doc.path, new TextDecoder().decode(data));
+  } catch (e) {
+    toast(`Reload failed: ${errText(e)}`, 'error');
   }
 }
 
-async function handleDestroyVM(vmId: string) {
-  const bridge = vmBridges.get(vmId);
-  if (bridge) {
-    bridge.disconnect();
-    bridge.element.remove();
-    bridge.destroy();
-    vmBridges.delete(vmId);
-  }
+function scheduleAutosave(doc: Doc): void {
+  const prev = autosaveTimers.get(doc);
+  if (prev) clearTimeout(prev);
+  if (!settings.autosave) return;
+  autosaveTimers.set(doc, setTimeout(() => {
+    autosaveTimers.delete(doc);
+    if (doc.dirty) void saveDoc(doc);
+  }, 900));
+}
 
-  await vmManager.destroy(vmId);
-  updateVMList();
-
-  if (vmId === activeVMId) {
-    const remaining = vmManager.getAllInstances();
-    if (remaining.length > 0) {
-      switchToVM(remaining[0].id);
-    } else {
-      activeVMId = null;
-      currentFilePath = null;
-      codeEditor?.setContent('', 'no file open');
-      updateEditorTab('no file open');
-      updateTerminalLabel(null);
-      const fileTree = document.getElementById('file-tree');
-      if (fileTree) fileTree.innerHTML = '';
-    }
+async function saveDoc(doc: Doc): Promise<void> {
+  const s = sessionById(doc.vmId);
+  const w = ws(s || null);
+  if (!w || !s || !doc.state || doc.saving) return;
+  const content = editor.content(doc);
+  if (content === doc.saved && !doc.dirty) return;
+  editor.markSaving(doc, true);
+  try {
+    await w.writeFile(doc.path, new TextEncoder().encode(content));
+    editor.markSaved(doc, content);
+    if (s.spec.restoreWorkspace) schedulePersist(s);
+  } catch (e) {
+    editor.markSaving(doc, false);
+    toast(`Save failed: ${errText(e)}`, 'error');
   }
 }
 
-function switchToVM(vmId: string) {
-  if (vmId === activeVMId) return;
-  const instance = vmManager.getInstance(vmId);
-
-  if (activeVMId) {
-    const oldBridge = vmBridges.get(activeVMId);
-    if (oldBridge) oldBridge.element.style.display = 'none';
+async function createEntry(dir: string, name: string, isDir: boolean): Promise<boolean> {
+  const w = ws();
+  if (!w || !active) return false;
+  const clean = name.replace(/\/+$/, '');
+  const path = joinPath(dir, clean);
+  try {
+    if (isDir || name.endsWith('/')) await w.mkdir(path);
+    else await w.createFile(path);
+    await refreshTree();
+    if (!isDir && !name.endsWith('/')) editor.openText(active.id, path, '');
+    schedulePersist(active);
+    return true;
+  } catch (e) {
+    toast(errText(e), 'error');
+    return false;
   }
-
-  activeVMId = vmId;
-
-  const targetBridge = vmBridges.get(vmId);
-  if (targetBridge) {
-    targetBridge.element.style.display = 'block';
-    targetBridge.terminal.focus();
-    targetBridge.resize();
-  }
-
-  currentFilePath = null;
-  codeEditor?.setContent('', 'no file open');
-  updateEditorTab('no file open');
-  setUnsaved(false);
-
-  updateVMList();
-  updateTerminalLabel(vmId);
-  updateStatus(instance.state === 'running' ? 'Running' : instance.state);
-
-  refreshFileExplorer();
 }
 
+async function renameEntry(from: string, to: string): Promise<boolean> {
+  const w = ws();
+  if (!w || !active) return false;
+  try {
+    await w.rename(from, to);
+    editor.renamed(active.id, from, to);
+    await refreshTree();
+    schedulePersist(active);
+    return true;
+  } catch (e) {
+    toast(errText(e), 'error');
+    return false;
+  }
+}
 
-function showISOPicker(): Promise<ISOEntry | null> {
-  return new Promise((resolve) => {
-    document.getElementById('iso-picker')?.remove();
-
-    const overlay = document.createElement('div');
-    overlay.id = 'iso-picker';
-    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(10,10,10,0.92);backdrop-filter:blur(8px);z-index:9999;display:flex;align-items:center;justify-content:center;animation:fade-in 200ms ease-out;';
-
-    const panel = document.createElement('div');
-    panel.style.cssText = 'background:var(--menu-bg);border:1px solid var(--line);padding:32px;max-width:560px;width:90%;max-height:80vh;overflow-y:auto;animation:fade-in 250ms ease-out;';
-
-    const title = document.createElement('div');
-    title.style.cssText = 'font-family:var(--font-display);font-size:24px;font-weight:900;letter-spacing:-0.04em;text-transform:uppercase;color:var(--text-main);margin-bottom:4px;';
-    title.textContent = 'CHOOSE OS';
-    panel.appendChild(title);
-
-    const subtitle = document.createElement('div');
-    subtitle.style.cssText = 'font-family:var(--font-mono);font-size:10px;color:var(--text-dim);letter-spacing:0.1em;text-transform:uppercase;margin-bottom:24px;';
-    subtitle.textContent = 'Select an operating system for this VM instance';
-    panel.appendChild(subtitle);
-
-    for (const iso of ISO_CATALOG) {
-      const card = document.createElement('div');
-      card.style.cssText = `padding:16px;border:1px solid var(--line);margin-bottom:8px;cursor:pointer;transition:all 120ms;${iso.id === selectedISO.id ? 'border-color:var(--brand);background:rgba(255,61,0,0.04);' : ''}`;
-
-      card.addEventListener('mouseenter', () => { card.style.borderColor = 'var(--brand)'; card.style.background = 'rgba(255,61,0,0.04)'; });
-      card.addEventListener('mouseleave', () => { if (iso.id !== selectedISO.id) { card.style.borderColor = 'var(--line)'; card.style.background = 'transparent'; } });
-
-      const header = document.createElement('div');
-      header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;';
-      header.innerHTML = `
-        <span style="font-family:var(--font-display);font-size:14px;font-weight:700;color:var(--text-main);">${iso.name}</span>
-        <span style="font-family:var(--font-mono);font-size:9px;color:var(--text-dim);letter-spacing:0.1em;">${iso.size}</span>
-      `;
-      card.appendChild(header);
-
-      const desc = document.createElement('div');
-      desc.style.cssText = 'font-family:var(--font-mono);font-size:11px;color:var(--text-dim);margin-bottom:8px;';
-      desc.textContent = iso.description;
-      card.appendChild(desc);
-
-      const tags = document.createElement('div');
-      tags.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;';
-      for (const feat of iso.features) {
-        const tag = document.createElement('span');
-        tag.style.cssText = 'font-family:var(--font-mono);font-size:9px;padding:2px 8px;border:1px solid var(--line);color:var(--text-dim);letter-spacing:0.05em;';
-        tag.textContent = feat;
-        tags.appendChild(tag);
-      }
-      card.appendChild(tags);
-
-      card.addEventListener('click', () => {
-        if (iso.id === 'custom') {
-          const url = prompt('Enter ISO or disk image URL:');
-          if (!url) return;
-          const customISO = { ...iso, url };
-          selectedISO = customISO;
-          overlay.remove();
-          resolve(customISO);
-        } else {
-          selectedISO = iso;
-          overlay.remove();
-          resolve(iso);
-        }
-      });
-
-      panel.appendChild(card);
-    }
-
-    const cancelBtn = document.createElement('button');
-    cancelBtn.className = 'h-btn';
-    cancelBtn.style.cssText = 'margin-top:16px;width:100%;justify-content:center;';
-    cancelBtn.textContent = 'CANCEL';
-    cancelBtn.addEventListener('click', () => { overlay.remove(); resolve(null); });
-    panel.appendChild(cancelBtn);
-
-    overlay.appendChild(panel);
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) { overlay.remove(); resolve(null); } });
-    document.body.appendChild(overlay);
+async function removeEntry(path: string, isDir: boolean): Promise<void> {
+  const w = ws();
+  if (!w || !active) return;
+  const ok = await confirmDialog({
+    title: `Delete ${baseName(path)}?`,
+    message: isDir ? 'The folder and everything inside it will be removed from the VM.' : 'The file will be removed from the VM.',
+    confirm: 'Delete',
+    danger: true,
   });
-}
-
-
-function cleanupEverything() {
-  for (const [, bridge] of vmBridges) {
-    bridge.disconnect();
-    bridge.destroy();
+  if (!ok) return;
+  try {
+    await w.remove(path);
+    editor.removed(active.id, path);
+    await refreshTree();
+    schedulePersist(active);
+  } catch (e) {
+    toast(`Delete failed: ${errText(e)}`, 'error');
   }
-  vmBridges.clear();
-  vmManager.destroyAll();
-  storage.clearEphemeral?.();
 }
 
-
-function initDragAndDrop() {
-  const overlay = document.createElement('div');
-  overlay.innerHTML = '<div style="font-family:var(--font-display);font-size:32px;font-weight:900;color:var(--brand);letter-spacing:-0.02em;">DROP FILES TO UPLOAD</div><div style="font-family:var(--font-mono);font-size:11px;color:var(--text-dim);margin-top:8px;letter-spacing:0.1em;text-transform:uppercase;">Files will be written to /root/</div>';
-  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(10,10,10,0.92);backdrop-filter:blur(8px);z-index:9999;display:none;flex-direction:column;align-items:center;justify-content:center;border:3px dashed var(--brand);';
-  document.body.appendChild(overlay);
-
-  let dragCounter = 0;
-  window.addEventListener('dragenter', (e) => { e.preventDefault(); dragCounter++; overlay.style.display = 'flex'; });
-  window.addEventListener('dragover', (e) => e.preventDefault());
-  window.addEventListener('dragleave', (e) => { e.preventDefault(); dragCounter--; if (dragCounter === 0) overlay.style.display = 'none'; });
-  window.addEventListener('drop', async (e) => {
-    e.preventDefault();
-    dragCounter = 0;
-    overlay.style.display = 'none';
-    const bridge = activeBridge();
-    if (!activeVMId || !bridge) return;
-    updateStatus('Processing dropped files...');
-
-    const items = e.dataTransfer?.items;
-    if (!items) return;
-
-    const fileEntries: { path: string; buffer: ArrayBuffer }[] = [];
-
-    const traverse = async (entry: FileSystemEntry, path: string) => {
-      if (entry.isFile) {
-        const file = await new Promise<File>((resolve, reject) => (entry as FileSystemFileEntry).file(resolve, reject));
-        fileEntries.push({ path: path + file.name, buffer: await file.arrayBuffer() });
-      } else if (entry.isDirectory) {
-        const dirReader = (entry as FileSystemDirectoryEntry).createReader();
-        const entries = await new Promise<FileSystemEntry[]>((resolve, reject) => dirReader.readEntries(resolve, reject));
-        await bridge.captureCommand(`mkdir -p "/root/${path}${entry.name}"`, 2000);
-        for (const child of entries) {
-          await traverse(child, path + entry.name + '/');
-        }
-      }
-    };
-
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (item.kind === 'file') {
-        const entry = item.webkitGetAsEntry();
-        if (entry) await traverse(entry, '');
-      }
-    }
-
-    if (fileEntries.length === 0) { updateStatus('Running'); return; }
-
-    const CHUNK_SIZE = 48;
-    let processed = 0;
-    for (const { path, buffer } of fileEntries) {
-      updateStatus(`Writing ${path} (${processed + 1}/${fileEntries.length})...`);
-      const uint8 = new Uint8Array(buffer);
-      if (uint8.length === 0) {
-        await bridge.captureCommand(`touch "/root/${path}"`, 2000);
-      } else {
-        for (let i = 0; i < uint8.length; i += CHUNK_SIZE) {
-          const chunk = uint8.subarray(i, i + CHUNK_SIZE);
-          let hex = '';
-          for (const byte of chunk) hex += `\\x${byte.toString(16).padStart(2, '0')}`;
-          const op = i === 0 ? '>' : '>>';
-          await bridge.captureCommand(`printf '${hex}' ${op} "/root/${path}"`, 10000);
-          await sleep(5);
-        }
-      }
-      processed++;
-    }
-    updateStatus('Running');
-    setTimeout(() => refreshFileExplorer(), 500);
-  });
+async function downloadPath(vmId: string, path: string, isDir: boolean): Promise<void> {
+  const s = sessionById(vmId);
+  const w = ws(s || null);
+  if (!w) return;
+  const name = path === WORKSPACE ? 'workspace' : baseName(path);
+  const t = toast(`Preparing ${name}${isDir ? '.tar.gz' : ''}`, 'progress');
+  try {
+    const data = isDir ? await w.downloadDir(path) : await w.readFile(path);
+    download(data, isDir ? `${name}.tar.gz` : name);
+    t.done(`Downloaded ${name}${isDir ? '.tar.gz' : ''} (${formatBytes(data.length)})`);
+  } catch (e) {
+    t.done(`Download failed: ${errText(e)}`, 'error');
+  }
 }
 
-async function loadLatestSnapshot() {
-  if (!activeVMId) return;
-  const state = await storage.loadSnapshot(activeVMId);
-  if (state) {
-    updateStatus('Restoring snapshot...');
-    const vm = vmManager.getInstance(activeVMId);
-    if (vm?.emulator) {
-      vm.emulator.restore_state(state);
-      updateStatus('Running');
+async function uploadEntries(dir: string, entries: TarEntry[]): Promise<void> {
+  const w = ws();
+  if (!w || !active || !entries.length) return;
+  const files = entries.filter((e) => !e.dir);
+  const bytes = files.reduce((n, e) => n + (e.data?.length || 0), 0);
+  const label = files.length === 1 ? files[0].path : `${files.length} files`;
+  const t = toast(`Uploading ${label}`, 'progress', { detail: `${formatBytes(bytes)} into ${dir}` });
+  try {
+    await w.upload(dir, entries, (d, tot) => t.update(`Uploading ${label}`, tot ? d / tot : 1));
+    t.done(`Uploaded ${label} to ${relPath(dir) || 'workspace'}`);
+    await refreshTree();
+    if (files.length === 1) explorer.select(joinPath(dir, files[0].path));
+    schedulePersist(active);
+  } catch (e) {
+    t.done(`Upload failed: ${errText(e)}`, 'error');
+  }
+}
+
+async function uploadPicker(dir: string): Promise<void> {
+  const files = await pickFiles({ multiple: true });
+  if (!files.length) return;
+  const entries: TarEntry[] = [];
+  for (const f of files) entries.push({ path: f.name, data: new Uint8Array(await f.arrayBuffer()) });
+  await uploadEntries(dir, entries);
+}
+
+async function uploadDropped(dir: string, dt: DataTransfer): Promise<void> {
+  if (!active?.ready) {
+    toast('Wait for the VM to finish booting before uploading', 'error');
+    return;
+  }
+  const entries: TarEntry[] = [];
+  const walk = async (entry: FileSystemEntry, prefix: string): Promise<void> => {
+    if (entry.isFile) {
+      const file = await new Promise<File>((res, rej) => (entry as FileSystemFileEntry).file(res, rej));
+      entries.push({ path: prefix + file.name, data: new Uint8Array(await file.arrayBuffer()) });
+    } else if (entry.isDirectory) {
+      entries.push({ path: prefix + entry.name, dir: true });
+      const reader = (entry as FileSystemDirectoryEntry).createReader();
+      for (;;) {
+        const batch = await new Promise<FileSystemEntry[]>((res, rej) => reader.readEntries(res, rej));
+        if (!batch.length) break;
+        for (const c of batch) await walk(c, `${prefix}${entry.name}/`);
+      }
     }
+  };
+  const roots = Array.from(dt.items || [])
+    .filter((i) => i.kind === 'file')
+    .map((i) => i.webkitGetAsEntry())
+    .filter((e): e is FileSystemEntry => !!e);
+  if (roots.length) {
+    for (const r of roots) await walk(r, '');
   } else {
-    updateStatus('No snapshot found');
-    setTimeout(() => updateStatus('Running'), 2000);
+    for (const f of Array.from(dt.files)) entries.push({ path: f.name, data: new Uint8Array(await f.arrayBuffer()) });
   }
+  await uploadEntries(dir, entries);
 }
 
-
-function updateStatus(msg: string) {
-  const el = document.getElementById('boot-status');
-  if (el) el.textContent = msg;
-  const statusBar = document.getElementById('vm-status-text');
-  if (statusBar) statusBar.textContent = msg;
-}
-
-function updateBootStep(msg: string) {
-  const steps = document.querySelectorAll('.boot-step');
-  const lower = msg.toLowerCase();
-  steps.forEach((step) => {
-    const text = step.textContent?.toLowerCase() || '';
-    const dot = step.querySelector('.boot-step-dot') as HTMLElement;
-    if (!dot) return;
-    if (
-      (text.includes('runtime') && lower.includes('runtime')) ||
-      (text.includes('kernel') && (lower.includes('kernel') || lower.includes('boot'))) ||
-      (text.includes('serial') && lower.includes('ready')) ||
-      (text.includes('configure') && lower.includes('configur'))
-    ) {
-      dot.style.background = '#FF3D00';
-      step.classList.add('active');
-    }
-  });
-}
-
-function updateProgress(ratio: number) {
-  const el = document.getElementById('import-progress');
-  if (el) el.style.width = `${ratio * 100}%`;
-}
-
-function updateEditorTab(filename: string) {
-  const el = document.getElementById('editor-tab-name');
-  if (el) el.textContent = filename;
-}
-
-function updateTerminalLabel(vmId: string | null) {
-  const el = document.getElementById('terminal-vm-label');
-  if (!el) return;
-  if (!vmId) { el.textContent = '-'; return; }
-  const instances = vmManager.getAllInstances();
-  const idx = instances.findIndex(i => i.id === vmId);
-  const shortId = vmId.replace(/^vm-/, '').slice(0, 8);
-  el.textContent = idx >= 0 ? `Instance ${idx + 1} (${shortId})` : shortId;
-}
-
-function updateVMList() {
-  const list = document.getElementById('vm-list');
-  if (!list) return;
-  list.innerHTML = '';
-  const instances = vmManager.getAllInstances();
-  for (let idx = 0; idx < instances.length; idx++) {
-    const vm = instances[idx];
-    const item = document.createElement('div');
-    item.className = `vm-item ${vm.id === activeVMId ? 'active' : ''}`;
-    const shortId = vm.id.replace(/^vm-/, '').slice(0, 8);
-    item.innerHTML = `
-      <span class="vm-dot ${vm.state}"></span>
-      <span class="vm-label">Instance ${idx + 1} <span style="opacity:0.4;font-size:9px;">${shortId}</span></span>
-      <button class="vm-destroy" title="Destroy">&times;</button>
-    `;
-    item.addEventListener('click', () => switchToVM(vm.id));
-    item.querySelector('.vm-destroy')!.addEventListener('click', (e) => {
-      e.stopPropagation();
-      handleDestroyVM(vm.id);
+async function runImport(value: string): Promise<void> {
+  const s = active;
+  const w = ws(s);
+  if (!w || !s) {
+    toast('Start a VM before importing', 'error');
+    return;
+  }
+  let repo;
+  try {
+    repo = parseRepo(value);
+  } catch (e) {
+    toast(errText(e), 'error');
+    return;
+  }
+  importAbort = new AbortController();
+  setImporting(true);
+  const label = `${repo.owner}/${repo.name}`;
+  const t = toast(`Importing ${label}`, 'progress');
+  try {
+    const fetched = await fetchRepo(repo, (msg, r) => t.update(msg, r), importAbort.signal);
+    let dest = joinPath(WORKSPACE, repo.subdir ? baseName(repo.subdir) : repo.name);
+    const existing = await w.list();
+    const taken = new Set(existing.entries.map((e: FsEntry) => e.path));
+    for (let i = 2; taken.has(dest); i++) dest = joinPath(WORKSPACE, `${repo.name}-${i}`);
+    t.update(`Writing ${fetched.entries.length} files to the VM`, 0);
+    await w.upload(dest, fetched.entries, (d, tot) => t.update(`Writing ${formatBytes(fetched.bytes)} to the VM`, tot ? d / tot : 1));
+    await refreshTree();
+    schedulePersist(s);
+    const skipped = fetched.skipped.length ? `, ${fetched.skipped.length} skipped` : '';
+    t.done(`Imported ${label}@${fetched.ref} (${fetched.entries.length} files${skipped})`);
+    const readmeEntry = fetched.entries.find((e) => /^readme(\.md|\.markdown|\.txt)?$/i.test(e.path));
+    if (readmeEntry && fetched.readme) editor.openText(s.id, joinPath(dest, readmeEntry.path), fetched.readme);
+    explorer.select(dest);
+    const cmds = fetched.readme ? suggestCommands(fetched.readme) : [];
+    toast(`${label} is in ${relPath(dest)}`, 'info', {
+      duration: 9000,
+      action: cmds.length
+        ? { label: `${cmds.length} setup hints`, onClick: () => importHintsDialog(label, cmds, (c) => { s.term.send(`cd ${q(dest)} && ${c}`); s.term.focus(); }) }
+        : { label: 'Open in terminal', onClick: () => { s.term.send(`cd ${q(dest)}\n`); s.term.focus(); } },
     });
-    list.appendChild(item);
+    ($('#import-input') as HTMLInputElement).value = '';
+  } catch (e) {
+    t.done(`Import failed: ${errText(e)}`, 'error');
+  } finally {
+    importAbort = null;
+    setImporting(false);
   }
 }
 
-
-function initPanelResize() {
-  const resizer = document.getElementById('panel-resizer');
-  const editorPanel = document.getElementById('editor-panel');
-  const termPanel = document.getElementById('terminal-panel');
-  if (!resizer || !editorPanel || !termPanel) return;
-
-  let isResizing = false;
-  resizer.addEventListener('mousedown', (e) => {
-    isResizing = true;
-    document.body.style.cursor = 'row-resize';
-    document.body.style.userSelect = 'none';
-    e.preventDefault();
-  });
-  document.addEventListener('mousemove', (e) => {
-    if (!isResizing) return;
-    const container = editorPanel.parentElement!;
-    const rect = container.getBoundingClientRect();
-    const ratio = (e.clientY - rect.top) / rect.height;
-    const clamped = Math.max(0.15, Math.min(0.85, ratio));
-    editorPanel.style.flex = `0 0 ${clamped * 100}%`;
-    termPanel.style.flex = `0 0 ${(1 - clamped) * 100}%`;
-    activeBridge()?.resize();
-    codeEditor?.resize();
-  });
-  document.addEventListener('mouseup', () => {
-    if (isResizing) {
-      isResizing = false;
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-    }
-  });
+function setImporting(on: boolean): void {
+  const btn = $('#import-btn') as HTMLButtonElement;
+  clear(btn);
+  if (on) btn.append(icon('loader', 14, 'spin'), 'Cancel');
+  else btn.append('Import');
+  btn.classList.toggle('busy', on);
 }
 
-function initKeyboardShortcuts() {
-  document.addEventListener('keydown', (e) => {
-    if (e.ctrlKey && e.key === '`') {
-      e.preventDefault();
-      activeBridge()?.terminal.focus();
-    }
-    if (e.ctrlKey && e.shiftKey && e.key === 'E') {
-      e.preventDefault();
-      codeEditor?.view.focus();
-    }
-    if (e.ctrlKey && e.key === 'b') {
-      e.preventDefault();
-      const sidebar = document.getElementById('sidebar');
-      if (sidebar) {
-        sidebar.style.display = sidebar.style.display === 'none' ? '' : 'none';
-        activeBridge()?.resize();
-        codeEditor?.resize();
-      }
-    }
+async function takeSnapshot(s: VMSession | null = active): Promise<void> {
+  if (!s?.ready) return;
+  const name = await promptDialog({
+    title: 'Save snapshot',
+    label: 'Name',
+    value: `${s.name} · ${new Date().toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`,
+    confirm: 'Save snapshot',
+    hint: 'Captures memory, CPU and every running process. Usually a few dozen MB.',
   });
+  if (!name) return;
+  const t = toast(`Saving snapshot of ${s.name}`, 'progress');
+  try {
+    for (const d of editor.dirtyDocs(s.id)) await saveDoc(d);
+    const state = await s.saveState();
+    const meta: SnapshotMeta = { id: crypto.randomUUID(), name, image: s.spec.image, memoryMB: s.spec.memoryMB, network: s.spec.network, createdAt: Date.now(), size: state.byteLength };
+    await storage.saveSnapshot(meta, state);
+    void navigator.storage?.persist?.();
+    t.done(`Saved "${name}" (${formatBytes(state.byteLength)})`);
+  } catch (e) {
+    t.done(`Snapshot failed: ${errText(e)}`, 'error');
+  }
 }
 
-function initResizeHandler() {
-  let resizeTimer: ReturnType<typeof setTimeout>;
-  window.addEventListener('resize', () => {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-      activeBridge()?.resize();
-      codeEditor?.resize();
-    }, 80);
+async function restoreSnapshot(meta: SnapshotMeta): Promise<void> {
+  if (sessions.length >= MAX_VMS) {
+    toast(`You can run up to ${MAX_VMS} VMs at once. Remove one first.`, 'error');
+    return;
+  }
+  const state = await storage.loadSnapshot(meta.id);
+  if (!state) {
+    toast('Snapshot data is missing', 'error');
+    return;
+  }
+  const image = findImage(meta.image.id) || meta.image;
+  bootSession({ name: meta.name.slice(0, 32), image, memoryMB: meta.memoryMB, network: meta.network, restoreWorkspace: false }, state);
+}
+
+async function restartVM(s: VMSession | null = active): Promise<void> {
+  if (!s) return;
+  const dirty = editor.dirtyDocs(s.id);
+  const ok = await confirmDialog({
+    title: `Restart ${s.name}?`,
+    message: s.spec.restoreWorkspace
+      ? `Running programs stop and the VM reboots. ${dirty.length ? 'Unsaved editor changes are saved first, and ' : ''}/workspace is restored from your last sync.`
+      : 'Running programs stop and the VM reboots. Files in /workspace live in RAM and will be lost.',
+    confirm: 'Restart',
+    danger: !s.spec.restoreWorkspace,
   });
+  if (!ok) return;
+  if (s.ready) {
+    for (const d of dirty) await saveDoc(d);
+    if (s.spec.restoreWorkspace) await persistNow(s);
+  }
+  if (s === active) explorer.setStatus('loading');
+  s.restart();
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+async function removeVM(s: VMSession): Promise<void> {
+  const dirty = editor.dirtyDocs(s.id);
+  const ok = await confirmDialog({
+    title: `Remove ${s.name}?`,
+    message: dirty.length
+      ? `${dirty.length} file${dirty.length > 1 ? 's have' : ' has'} unsaved changes. The VM and its memory are discarded.`
+      : s.spec.restoreWorkspace
+        ? 'The VM is shut down and discarded. Your synced workspace stays in this browser.'
+        : 'The VM is shut down and everything in it is discarded.',
+    confirm: 'Remove',
+    danger: true,
+  });
+  if (!ok) return;
+  if (s.ready && s.spec.restoreWorkspace && !dirty.length) await persistNow(s).catch(() => {});
+  const idx = sessions.indexOf(s);
+  sessions.splice(idx, 1);
+  workspaces.delete(s.id);
+  editor.closeVM(s.id);
+  explorer.forget(s.id);
+  await s.dispose();
+  if (active === s) activate(sessions[Math.max(0, idx - 1)] || null);
+  else renderVMList();
 }
 
+async function renameVM(s: VMSession): Promise<void> {
+  const n = await promptDialog({ title: 'Rename VM', value: s.name, confirm: 'Rename', validate: (v) => (v.length > 32 ? 'Keep it under 32 characters' : v ? null : 'Required') });
+  if (!n) return;
+  s.name = n;
+  renderVMList();
+  renderTermHead();
+  renderStatus();
+}
 
-async function init() {
-  const editorContainer = document.getElementById('code-editor')!;
-  codeEditor = createEditor(
-    editorContainer,
-    '# Click a file in the sidebar to open it here.\n',
-    'welcome.txt'
+async function wipeWorkspace(): Promise<void> {
+  const s = active;
+  const w = ws(s);
+  if (!w || !s) return;
+  const ok = await confirmDialog({
+    title: 'Wipe workspace?',
+    message: 'Deletes everything in /workspace on this VM and the saved copy in this browser. Snapshots are not affected.',
+    confirm: 'Wipe',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await w.wipe();
+    await storage.clearWorkspace();
+    editor.removed(s.id, WORKSPACE);
+    sync.bytes = 0;
+    sync.savedAt = Date.now();
+    await refreshTree();
+    toast('Workspace wiped', 'success');
+  } catch (e) {
+    toast(`Wipe failed: ${errText(e)}`, 'error');
+  }
+}
+
+async function openNewVM(): Promise<void> {
+  const res = await newVmDialog({ defaultName: nextName(), last: lastSpec, atLimit: sessions.length >= MAX_VMS });
+  if (!res) return;
+  lastSpec = res.last;
+  void storage.setPref('lastSpec', lastSpec);
+  bootSession(res.spec);
+}
+
+const PHASES: { key: Phase; label: string }[] = [
+  { key: 'loading', label: 'Load image' },
+  { key: 'booting', label: 'Boot kernel' },
+  { key: 'login', label: 'Log in' },
+  { key: 'init', label: 'Prepare workspace' },
+];
+
+function renderBoot(): void {
+  const el = $('#boot');
+  const noVm = $('#no-vm');
+  const s = active;
+  noVm.hidden = !!s;
+  if (!s) {
+    el.hidden = true;
+    clear(noVm);
+    noVm.append(
+      h(
+        'div',
+        { class: 'no-vm-card' },
+        h('div', { class: 'empty-mark' }, icon('cpu', 22)),
+        h('div', { class: 'empty-title' }, 'No machine running'),
+        h('div', { class: 'empty-sub' }, 'Start a fresh VM or restore one from a snapshot.'),
+        h('div', { class: 'row-gap' },
+          h('button', { class: 'btn primary sm', type: 'button', onclick: () => void openNewVM() }, icon('plus', 14), 'New VM'),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => openSnapshots() }, icon('history', 14), 'Snapshots'),
+        ),
+      ),
+    );
+    return;
+  }
+  const show = s.phase !== 'ready';
+  el.hidden = !show;
+  el.classList.toggle('error', s.phase === 'error');
+  if (!show) return;
+  clear(el);
+  const order = PHASES.map((p) => p.key);
+  const cur = s.phase === 'error' ? -1 : order.indexOf(s.phase === 'login' && s.spec.image.id === 'buildroot-6.8' ? 'login' : s.phase);
+  const secs = ((performance.now() - s.startedAt) / 1000).toFixed(1);
+  const steps = h('ol', { class: 'boot-steps' });
+  PHASES.forEach((p, i) => {
+    const state = s.phase === 'error' ? (i === 0 ? 'done' : '') : i < cur ? 'done' : i === cur ? 'now' : '';
+    steps.append(h('li', { class: `boot-step ${state}` }, h('span', { class: 'boot-dot' }, state === 'done' ? icon('check', 11) : null), p.label));
+  });
+  const pct = s.phase === 'loading' ? Math.round(s.progress * 100) : null;
+  el.append(
+    h(
+      'div',
+      { class: 'boot-card' },
+      h('div', { class: 'boot-head' },
+        h('span', { class: `boot-led ${s.phase === 'error' ? 'err' : ''}` }),
+        h('span', { class: 'boot-name' }, s.name),
+        h('span', { class: 'boot-time', 'data-boot-timer': '1' }, `${secs}s`),
+      ),
+      h('div', { class: 'boot-detail' }, s.phase === 'error' ? s.error || 'Something went wrong' : `${s.detail}${pct !== null && pct > 0 ? ` · ${pct}%` : ''}`),
+      h('div', { class: 'boot-progress' }, h('i', { style: `transform:scaleX(${s.phase === 'error' ? 1 : Math.max(0.04, (cur + (pct !== null ? s.progress : 0.5)) / PHASES.length)})` })),
+      s.phase === 'error'
+        ? h('div', { class: 'row-gap' },
+            h('button', { class: 'btn primary xs', type: 'button', onclick: () => s.restart() }, icon('restart', 12), 'Retry'),
+            h('button', { class: 'btn ghost xs', type: 'button', onclick: () => void removeVM(s) }, 'Remove'),
+          )
+        : steps,
+    ),
   );
-  updateEditorTab('no file open');
-
-  codeEditor.onSave(() => saveCurrentFile());
-
-  codeEditor.onChange(() => {
-    if (currentFilePath) {
-      setUnsaved(true);
-      triggerAutoSave();
-    }
-  });
-
-  const gpuMeta = document.createElement('span');
-  if ((navigator as any).gpu) {
-    gpuMeta.innerHTML = '<span style="color:var(--green)">WebGPU</span>';
-  } else {
-    gpuMeta.innerHTML = 'WebGL';
-  }
-  document.querySelector('.footer-right')?.prepend(gpuMeta);
-
-  initPanelResize();
-  initKeyboardShortcuts();
-  initResizeHandler();
-  initDragAndDrop();
-
-  document.getElementById('boot-btn')?.addEventListener('click', bootNewVM);
-  document.getElementById('import-btn')?.addEventListener('click', handleGitHubImport);
-  document.getElementById('reset-btn')?.addEventListener('click', handleResetVM);
-  document.getElementById('new-vm-btn')?.addEventListener('click', async () => {
-    const iso = await showISOPicker();
-    if (iso) await bootNewVM();
-  });
-
-  const snapshotBtn = document.getElementById('snapshot-btn');
-  if (snapshotBtn) {
-    snapshotBtn.addEventListener('click', (e) => {
-      if (e.shiftKey) loadLatestSnapshot();
-      else handleSnapshotSave();
-    });
-    snapshotBtn.title = 'Click to Save | Shift+Click to Restore';
-  }
-
-  const saveBtn = document.getElementById('save-btn');
-  if (saveBtn) {
-    saveBtn.addEventListener('click', () => saveCurrentFile());
-  }
-
-  document.getElementById('refresh-files-btn')?.addEventListener('click', () => refreshFileExplorer());
-  document.getElementById('github-url')?.addEventListener('keydown', (e) => {
-    if ((e as KeyboardEvent).key === 'Enter') handleGitHubImport();
-  });
-
-  window.addEventListener('beforeunload', () => cleanupEverything());
-  window.addEventListener('unload', () => cleanupEverything());
-
-  await bootNewVM();
 }
 
-document.addEventListener('DOMContentLoaded', init);
+setInterval(() => {
+  const s = active;
+  if (!s || s.phase === 'ready' || s.phase === 'error') return;
+  const t = document.querySelector<HTMLElement>('[data-boot-timer]');
+  if (t) t.textContent = `${((performance.now() - s.startedAt) / 1000).toFixed(1)}s`;
+}, 100);
 
+function phaseLabel(s: VMSession): string {
+  switch (s.phase) {
+    case 'ready': return 'Running';
+    case 'error': return 'Error';
+    case 'loading': return 'Loading';
+    default: return 'Booting';
+  }
+}
 
+function renderVMList(): void {
+  const el = $('#vm-list');
+  clear(el);
+  if (!sessions.length) {
+    el.append(h('button', { class: 'vm-empty', type: 'button', onclick: () => void openNewVM() }, icon('plus', 14), 'Start a VM'));
+  }
+  for (const s of sessions) {
+    const item = h(
+      'div',
+      { class: `vm${s === active ? ' active' : ''}`, role: 'button', tabindex: '0', title: `${s.name} · ${s.spec.image.kernel}` },
+      h('span', { class: `vm-led ${s.phase}` }),
+      h('div', { class: 'vm-text' }, h('div', { class: 'vm-name' }, s.name), h('div', { class: 'vm-meta' }, `${s.spec.image.name} · ${s.spec.memoryMB} MB${s.fromSnapshot ? ' · snapshot' : ''}`)),
+      h('span', { class: 'vm-state' }, phaseLabel(s)),
+      h('button', { class: 'icon-btn sm vm-more', type: 'button', 'aria-label': 'VM actions' }, icon('more', 15)),
+    );
+    item.addEventListener('click', (e) => {
+      if ((e.target as HTMLElement).closest('.vm-more')) {
+        const r = (e.target as HTMLElement).closest('.vm-more')!.getBoundingClientRect();
+        vmMenu(s, r.left, r.bottom + 4);
+        return;
+      }
+      if (s !== active) activate(s);
+    });
+    item.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && s !== active) activate(s);
+    });
+    item.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      vmMenu(s, e.clientX, e.clientY);
+    });
+    el.append(item);
+  }
+}
+
+function vmMenu(s: VMSession, x: number, y: number): void {
+  contextMenu(x, y, [
+    { label: 'Snapshot', icon: 'camera', disabled: !s.ready, onClick: () => void takeSnapshot(s) },
+    { label: 'Restart', icon: 'restart', onClick: () => void restartVM(s) },
+    { label: 'Rename', icon: 'pencil', onClick: () => void renameVM(s) },
+    'sep',
+    { label: 'Remove', icon: 'trash', danger: true, onClick: () => void removeVM(s) },
+  ]);
+}
+
+function renderTermHead(): void {
+  const chip = $('#term-chip');
+  clear(chip);
+  const s = active;
+  if (s) chip.append(h('span', { class: `vm-led ${s.phase}` }), s.name);
+  for (const id of ['#term-clear', '#term-snapshot', '#term-restart']) ($(id) as HTMLButtonElement).disabled = !s;
+  ($('#term-snapshot') as HTMLButtonElement).disabled = !s?.ready;
+}
+
+function chip(ic: IconName, text: string, title: string, cls = ''): HTMLElement {
+  return h('span', { class: `sb-item ${cls}`, title }, icon(ic, 13), text);
+}
+
+function renderStatus(): void {
+  const left = $('#sb-left');
+  const right = $('#sb-right');
+  clear(left);
+  clear(right);
+  const s = active;
+  if (s) {
+    left.append(h('span', { class: 'sb-item strong' }, h('span', { class: `vm-led ${s.phase}` }), s.name, h('span', { class: 'sb-dim' }, s.ready ? `booted in ${(s.bootMs / 1000).toFixed(1)}s` : s.detail)));
+    left.append(chip('cpu', `${s.spec.image.kernel} · ${s.spec.memoryMB} MB`, 'Kernel and memory'));
+    left.append(s.spec.network ? chip('wifi', 'fetch', 'Networking via the browser (HTTP, CORS sites)') : chip('wifiOff', 'offline', 'No networking for this VM', 'dim'));
+    if (s.ready) left.append(chip('zap', s.control?.fastTransfer ? '9p' : 'serial', s.control?.fastTransfer ? 'Files move through a virtio 9p share' : 'Files move as base64 over a second serial port'));
+  } else {
+    left.append(h('span', { class: 'sb-item dim' }, 'No VM'));
+  }
+  const doc = editor.current;
+  if (doc?.state) {
+    right.append(h('span', { class: 'sb-item' }, `Ln ${cursor.line}, Col ${cursor.col}${cursor.sel ? ` (${cursor.sel} selected)` : ''}`));
+    right.append(h('span', { class: 'sb-item' }, doc.language));
+  }
+  right.append(h('button', { class: 'sb-item sb-btn', type: 'button', title: 'Toggle autosave', onclick: () => applySettings({ ...settings, autosave: !settings.autosave }) }, icon(settings.autosave ? 'check' : 'x', 13), `Autosave ${settings.autosave ? 'on' : 'off'}`));
+}
+
+function renderSync(): void {
+  const el = $('#sync-status');
+  clear(el);
+  const s = active;
+  if (!s) return;
+  let ic: IconName = 'cloudCheck';
+  let text: string;
+  let cls = '';
+  if (!s.spec.restoreWorkspace) {
+    ic = 'cloud';
+    text = 'Not kept: files vanish with this VM';
+    cls = 'dim';
+  } else if (sync.saving) {
+    ic = 'loader';
+    text = 'Saving workspace';
+  } else if (sync.error) {
+    ic = 'alert';
+    text = sync.error;
+    cls = 'warn';
+  } else if (sync.pending) {
+    ic = 'cloud';
+    text = 'Changes pending';
+  } else if (sync.savedAt) {
+    text = `Kept in browser · ${formatBytes(sync.bytes)} · ${timeAgo(sync.savedAt)}`;
+  } else {
+    text = 'Workspace will be kept in this browser';
+    cls = 'dim';
+  }
+  el.className = `sync ${cls}`;
+  el.append(icon(ic, 14, ic === 'loader' ? 'spin' : ''), h('span', { class: 'sync-text', title: text }, text));
+}
+setInterval(renderSync, 15000);
+
+function openSnapshots(): void {
+  snapshotsDialog({
+    canSave: !!active?.ready,
+    activeName: active?.name ?? null,
+    onSave: () => takeSnapshot(active),
+    onRestore: (m) => void restoreSnapshot(m),
+  });
+}
+
+function applySettings(next: Settings): void {
+  settings = next;
+  editor.setWrap(settings.wrap);
+  void storage.setPref('settings', settings);
+  renderStatus();
+}
+
+function hydrateIcons(root: ParentNode = document): void {
+  root.querySelectorAll<HTMLElement>('[data-icon]').forEach((el) => {
+    const name = el.dataset.icon as IconName;
+    el.replaceWith(icon(name, el.closest('.icon-btn') ? 16 : 15));
+  });
+}
+
+function initLayout(): void {
+  const app = $('#app');
+  const savedSide = Number(localStorage.getItem('vb.side')) || 260;
+  const savedSplit = Number(localStorage.getItem('vb.split')) || 0.42;
+  app.style.setProperty('--side-w', `${savedSide}px`);
+  app.style.setProperty('--split', String(savedSplit));
+
+  const drag = (handle: HTMLElement, axis: 'x' | 'y', apply: (e: PointerEvent) => void, done: () => void) => {
+    handle.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      handle.setPointerCapture(e.pointerId);
+      document.body.classList.add(axis === 'x' ? 'resizing-x' : 'resizing-y');
+      const move = (ev: PointerEvent) => {
+        apply(ev);
+        active?.term.resize();
+        editor.measure();
+      };
+      const up = () => {
+        handle.removeEventListener('pointermove', move);
+        handle.removeEventListener('pointerup', up);
+        document.body.classList.remove('resizing-x', 'resizing-y');
+        done();
+      };
+      handle.addEventListener('pointermove', move);
+      handle.addEventListener('pointerup', up);
+    });
+  };
+  drag($('#side-resizer'), 'x', (e) => {
+    const w = Math.max(200, Math.min(480, e.clientX));
+    app.style.setProperty('--side-w', `${w}px`);
+  }, () => localStorage.setItem('vb.side', String(parseInt(app.style.getPropertyValue('--side-w')))));
+  drag($('#split'), 'y', (e) => {
+    const r = $('#main').getBoundingClientRect();
+    const ratio = Math.max(0.12, Math.min(0.85, (e.clientY - r.top) / r.height));
+    app.style.setProperty('--split', ratio.toFixed(3));
+  }, () => localStorage.setItem('vb.split', app.style.getPropertyValue('--split')));
+
+  let rt: ReturnType<typeof setTimeout>;
+  new ResizeObserver(() => {
+    clearTimeout(rt);
+    rt = setTimeout(() => {
+      active?.term.resize();
+      editor.measure();
+    }, 30);
+  }).observe($('#terminals'));
+}
+
+function initDropzone(): void {
+  const zone = $('#dropzone');
+  let depth = 0;
+  const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files');
+  window.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e)) return;
+    depth++;
+    $('#dropzone-target').textContent = `into ${explorer.selectedDir}`;
+    zone.hidden = false;
+  });
+  window.addEventListener('dragleave', (e) => {
+    if (!hasFiles(e)) return;
+    depth = Math.max(0, depth - 1);
+    if (!depth) zone.hidden = true;
+  });
+  window.addEventListener('dragover', (e) => {
+    if (hasFiles(e)) e.preventDefault();
+  });
+  window.addEventListener('drop', (e) => {
+    depth = 0;
+    zone.hidden = true;
+    if (!hasFiles(e) || !e.dataTransfer) return;
+    e.preventDefault();
+    void uploadDropped(explorer.selectedDir, e.dataTransfer);
+  });
+  $('#file-tree').addEventListener('drop', () => {
+    depth = 0;
+    zone.hidden = true;
+  });
+}
+
+function initKeys(): void {
+  document.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (isModalOpen()) return;
+    if (mod && e.key === '`') {
+      e.preventDefault();
+      active?.term.focus();
+    } else if (mod && e.shiftKey && (e.key === 'E' || e.key === 'e')) {
+      e.preventDefault();
+      editor.focus();
+    } else if (mod && !e.shiftKey && (e.key === 's' || e.key === 'S')) {
+      const inTerm = (e.target as HTMLElement)?.closest?.('.terminals');
+      if (inTerm) return;
+      e.preventDefault();
+      const d = editor.current;
+      if (d) void saveDoc(d);
+    }
+  });
+}
+
+function wire(): void {
+  hydrateIcons();
+  $('#new-vm-btn').addEventListener('click', () => void openNewVM());
+  $('#side-new-vm').addEventListener('click', () => void openNewVM());
+  $('#snapshots-btn').addEventListener('click', () => openSnapshots());
+  $('#settings-btn').addEventListener('click', () =>
+    settingsDialog(settings, applySettings, async () => {
+      await storage.clearAll();
+      localStorage.removeItem('github_token');
+      sync.savedAt = 0;
+      sync.bytes = 0;
+      renderSync();
+    }),
+  );
+  $('#import-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (importAbort) {
+      importAbort.abort();
+      return;
+    }
+    const v = ($('#import-input') as HTMLInputElement).value;
+    if (v.trim()) void runImport(v);
+    else ($('#import-input') as HTMLInputElement).focus();
+  });
+  $('#tree-new-file').addEventListener('click', () => active?.ready && explorer.startCreate(explorer.selectedDir, false));
+  $('#tree-new-dir').addEventListener('click', () => active?.ready && explorer.startCreate(explorer.selectedDir, true));
+  $('#tree-upload').addEventListener('click', () => active?.ready && void uploadPicker(explorer.selectedDir));
+  $('#tree-refresh').addEventListener('click', () => void refreshTree());
+  $('#tree-more').addEventListener('click', (e) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    contextMenu(r.right - 200, r.bottom + 4, [
+      { label: 'Collapse all', icon: 'collapse', onClick: () => explorer.collapseAll() },
+      { label: 'Download workspace', icon: 'download', disabled: !active?.ready, onClick: () => active && void downloadPath(active.id, WORKSPACE, true) },
+      { label: 'Save workspace now', icon: 'cloudCheck', disabled: !active?.ready || !active.spec.restoreWorkspace, onClick: () => active && void persistNow(active) },
+      'sep',
+      { label: 'Wipe workspace', icon: 'trash', danger: true, disabled: !active?.ready, onClick: () => void wipeWorkspace() },
+    ]);
+  });
+  $('#term-clear').addEventListener('click', () => {
+    active?.term.terminal.clear();
+    active?.term.focus();
+  });
+  $('#term-snapshot').addEventListener('click', () => void takeSnapshot());
+  $('#term-restart').addEventListener('click', () => void restartVM());
+  window.addEventListener('beforeunload', (e) => {
+    if (editor.dirtyDocs().length || sync.pending || sync.saving) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && active?.ready && sync.pending) void persistNow(active);
+  });
+}
+
+async function init(): Promise<void> {
+  wire();
+  initLayout();
+  initDropzone();
+  initKeys();
+  settings = await storage.getPref('settings', settings);
+  lastSpec = { ...lastSpec, ...(await storage.getPref<Partial<LastSpec>>('lastSpec', {})) };
+  editor.setWrap(settings.wrap);
+  const rec = await storage.loadWorkspace().catch(() => null);
+  if (rec) {
+    sync.savedAt = rec.savedAt;
+    sync.bytes = rec.bytes;
+  }
+  const image = (lastSpec.imageId !== 'custom' && findImage(lastSpec.imageId)) || IMAGES[0];
+  bootSession({ name: nextName(), image, memoryMB: lastSpec.memoryMB, network: lastSpec.network && image.network, restoreWorkspace: lastSpec.keepWorkspace });
+  if (import.meta.env.DEV) Object.assign(window, { __vb: { sessions, get active() { return active; }, editor, explorer, workspaces, parentOf } });
+}
+
+void init();
