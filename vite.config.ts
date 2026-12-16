@@ -1,4 +1,5 @@
 import { defineConfig } from 'vite';
+import { resolve } from 'node:path';
 
 export default defineConfig({
   root: '.',
@@ -18,11 +19,15 @@ export default defineConfig({
   build: {
     target: 'es2022',
     outDir: 'dist',
+    chunkSizeWarningLimit: 2000,
+    rollupOptions: {
+      input: {
+        main: resolve(__dirname, 'index.html'),
+        demo: resolve(__dirname, 'demo.html'),
+      },
+    },
   },
   optimizeDeps: {
     exclude: ['v86'],
   },
-  plugins: [],
 });
-
-
