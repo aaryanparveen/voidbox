@@ -1,245 +1,133 @@
-import type { GitHubRepo, RepoFile } from '../types';
+import type { TarEntry } from '../fs/tar';
 
-const GITHUB_API = 'https://api.github.com';
-const MAX_CONCURRENT_DOWNLOADS = 6;
-const MAX_FILE_SIZE = 1024 * 1024;
-
-
-export function parseGitHubUrl(url: string): GitHubRepo {
-
-  let cleaned = url.trim().replace(/\.git$/, '').replace(/\/$/, '');
-
-  cleaned = cleaned.replace(/^https?:\/\/(www\.)?github\.com\//, '');
-  cleaned = cleaned.replace(/^github\.com\//, '');
-
-  const parts = cleaned.split('/');
-  if (parts.length < 2) {
-    throw new Error(`Invalid GitHub URL: ${url}`);
-  }
-
-  const owner = parts[0];
-  const name = parts[1];
-  let branch = 'main';
-
-  if (parts.length >= 4 && parts[2] === 'tree') {
-    branch = parts.slice(3).join('/');
-  }
-
-  return {
-    owner,
-    name,
-    branch,
-    url: `https://github.com/${owner}/${name}`,
-  };
+export interface RepoRef {
+  owner: string;
+  name: string;
+  ref: string | null;
+  subdir: string;
 }
 
-
-export async function fetchRepoTree(
-  repo: GitHubRepo,
-  onProgress?: (msg: string) => void
-): Promise<RepoFile[]> {
-  onProgress?.(`Fetching tree for ${repo.owner}/${repo.name}@${repo.branch}...`);
-
-  try {
-    const treeUrl = `${GITHUB_API}/repos/${repo.owner}/${repo.name}/git/trees/${repo.branch}?recursive=1`;
-    const resp = await fetch(treeUrl, {
-      headers: githubHeaders(),
-    });
-
-    if (!resp.ok) {
-      if (repo.branch === 'main') {
-        repo.branch = 'master';
-        return fetchRepoTree(repo, onProgress);
-      }
-      throw new Error(`GitHub API error: ${resp.status}`);
-    }
-
-    const data = await resp.json();
-    const files: RepoFile[] = [];
-
-    for (const item of data.tree) {
-      if (item.type === 'blob' && item.size <= MAX_FILE_SIZE) {
-        files.push({
-          name: item.path.split('/').pop() || item.path,
-          path: item.path,
-          type: 'file',
-          size: item.size,
-        });
-      } else if (item.type === 'tree') {
-        files.push({
-          name: item.path.split('/').pop() || item.path,
-          path: item.path,
-          type: 'dir',
-        });
-      }
-    }
-
-    onProgress?.(`Found ${files.filter((f) => f.type === 'file').length} files`);
-    return files;
-  } catch (err) {
-    throw new Error(`Failed to fetch repo tree: ${err}`);
-  }
+export interface FetchedRepo {
+  ref: string;
+  entries: TarEntry[];
+  bytes: number;
+  skipped: string[];
+  readme: string | null;
 }
 
+const API = 'https://api.github.com';
+const RAW = 'https://raw.githubusercontent.com';
+const MAX_FILE = 4 * 1024 * 1024;
+const MAX_TOTAL = 40 * 1024 * 1024;
+const MAX_FILES = 3000;
+const CONCURRENCY = 8;
 
-export async function downloadFiles(
-  repo: GitHubRepo,
-  files: RepoFile[],
-  onProgress?: (downloaded: number, total: number, file: string) => void
-): Promise<Map<string, string>> {
-  const textFiles = files.filter(
-    (f) =>
-      f.type === 'file' &&
-      !isBinaryFile(f.name) &&
-      (f.size ?? 0) <= MAX_FILE_SIZE
-  );
-
-  const results = new Map<string, string>();
-  let downloaded = 0;
-  const total = textFiles.length;
-
-  const queue = [...textFiles];
-  const workers: Promise<void>[] = [];
-
-  for (let i = 0; i < MAX_CONCURRENT_DOWNLOADS; i++) {
-    workers.push(
-      (async () => {
-        while (queue.length > 0) {
-          const file = queue.shift()!;
-          try {
-            const url = `${GITHUB_API}/repos/${repo.owner}/${repo.name}/contents/${file.path}?ref=${repo.branch}`;
-            const resp = await fetch(url, {
-              headers: {
-                ...githubHeaders(),
-                Accept: 'application/vnd.github.v3.raw',
-              },
-            });
-
-            if (resp.ok) {
-              const content = await resp.text();
-              results.set(file.path, content);
-            }
-          } catch {
-          }
-          downloaded++;
-          onProgress?.(downloaded, total, file.path);
-        }
-      })()
-    );
+export function parseRepo(input: string): RepoRef {
+  let s = input.trim().replace(/\.git$/, '').replace(/\/+$/, '');
+  s = s.replace(/^git@github\.com:/, '').replace(/^(https?:\/\/)?(www\.)?github\.com\//, '');
+  const parts = s.split('/').filter(Boolean);
+  if (parts.length < 2 || !/^[\w.-]+$/.test(parts[0]) || !/^[\w.-]+$/.test(parts[1])) {
+    throw new Error('Use owner/repo or a github.com URL');
   }
-
-  await Promise.all(workers);
-  return results;
+  const ref: RepoRef = { owner: parts[0], name: parts[1], ref: null, subdir: '' };
+  if ((parts[2] === 'tree' || parts[2] === 'blob') && parts[3]) {
+    ref.ref = parts[3];
+    ref.subdir = parts.slice(4).join('/');
+  }
+  return ref;
 }
 
-
-export async function fetchReadme(repo: GitHubRepo): Promise<string | null> {
-  const readmeNames = ['README.md', 'README.rst', 'README.txt', 'README', 'readme.md'];
-
-  for (const name of readmeNames) {
-    try {
-      const url = `${GITHUB_API}/repos/${repo.owner}/${repo.name}/contents/${name}?ref=${repo.branch}`;
-      const resp = await fetch(url, {
-        headers: {
-          ...githubHeaders(),
-          Accept: 'application/vnd.github.v3.raw',
-        },
-      });
-      if (resp.ok) return await resp.text();
-    } catch {
-      continue;
-    }
-  }
-  return null;
-}
-
-
-export async function fetchDependencyFile(
-  repo: GitHubRepo
-): Promise<{ type: string; content: string } | null> {
-  const depFiles = [
-    { name: 'package.json', type: 'node' },
-    { name: 'requirements.txt', type: 'python' },
-    { name: 'Pipfile', type: 'python' },
-    { name: 'pyproject.toml', type: 'python' },
-    { name: 'Cargo.toml', type: 'rust' },
-    { name: 'go.mod', type: 'go' },
-    { name: 'Gemfile', type: 'ruby' },
-    { name: 'Makefile', type: 'make' },
-  ];
-
-  for (const dep of depFiles) {
-    try {
-      const url = `${GITHUB_API}/repos/${repo.owner}/${repo.name}/contents/${dep.name}?ref=${repo.branch}`;
-      const resp = await fetch(url, {
-        headers: {
-          ...githubHeaders(),
-          Accept: 'application/vnd.github.v3.raw',
-        },
-      });
-      if (resp.ok) {
-        return { type: dep.type, content: await resp.text() };
-      }
-    } catch {
-      continue;
-    }
-  }
-  return null;
-}
-
-
-export function generateWriteCommands(
-  files: Map<string, string>,
-  targetDir: string = '/home/user/project'
-): string[] {
-  const commands: string[] = [];
-
-  const dirs = new Set<string>();
-  for (const path of files.keys()) {
-    const parts = path.split('/');
-    for (let i = 1; i < parts.length; i++) {
-      dirs.add(parts.slice(0, i).join('/'));
-    }
-  }
-
-  commands.push(`mkdir -p ${targetDir}`);
-  for (const dir of Array.from(dirs).sort()) {
-    commands.push(`mkdir -p ${targetDir}/${dir}`);
-  }
-
-  for (const [path, content] of files.entries()) {
-    const b64 = btoa(unescape(encodeURIComponent(content)));
-    commands.push(
-      `echo '${b64}' | base64 -d > ${targetDir}/${path}`
-    );
-  }
-
-  return commands;
-}
-
-function isBinaryFile(filename: string): boolean {
-  const binaryExts = new Set([
-    'png', 'jpg', 'jpeg', 'gif', 'bmp', 'ico', 'svg',
-    'woff', 'woff2', 'ttf', 'eot', 'otf',
-    'zip', 'tar', 'gz', 'bz2', 'xz', '7z',
-    'exe', 'dll', 'so', 'dylib', 'o', 'a',
-    'pdf', 'doc', 'docx', 'xls', 'xlsx',
-    'mp3', 'mp4', 'wav', 'avi', 'mov',
-    'pyc', 'class', 'wasm',
-  ]);
-  const ext = filename.split('.').pop()?.toLowerCase() || '';
-  return binaryExts.has(ext);
-}
-
-function githubHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {
-    Accept: 'application/vnd.github.v3+json',
-  };
+function headers(): HeadersInit {
   const token = localStorage.getItem('github_token');
-  if (token) {
-    headers['Authorization'] = `token ${token}`;
-  }
-  return headers;
+  return token ? { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}` } : { Accept: 'application/vnd.github+json' };
 }
 
+async function api<T>(path: string): Promise<T> {
+  const r = await fetch(`${API}${path}`, { headers: headers() });
+  if (r.status === 403 || r.status === 429) {
+    const reset = Number(r.headers.get('x-ratelimit-reset')) * 1000;
+    const mins = reset ? Math.max(1, Math.round((reset - Date.now()) / 60000)) : null;
+    throw new Error(`GitHub rate limit reached${mins ? `, resets in ${mins} min` : ''}. Add a token in Settings.`);
+  }
+  if (r.status === 404) throw new Error('Repository or branch not found (private repos need a token)');
+  if (!r.ok) throw new Error(`GitHub API error ${r.status}`);
+  return r.json() as Promise<T>;
+}
 
+export async function fetchRepo(repo: RepoRef, onProgress: (msg: string, ratio?: number) => void, signal?: AbortSignal): Promise<FetchedRepo> {
+  onProgress(`Resolving ${repo.owner}/${repo.name}`);
+  let ref = repo.ref;
+  let subdir = repo.subdir;
+  if (!ref) {
+    const meta = await api<{ default_branch: string }>(`/repos/${repo.owner}/${repo.name}`);
+    ref = meta.default_branch;
+  }
+  type Tree = { tree: { path: string; type: string; size?: number; mode: string }[]; truncated: boolean };
+  let tree: Tree;
+  try {
+    tree = await api<Tree>(`/repos/${repo.owner}/${repo.name}/git/trees/${encodeURIComponent(ref)}?recursive=1`);
+  } catch (e) {
+    const segs = [ref, ...subdir.split('/').filter(Boolean)];
+    let found: Tree | null = null;
+    for (let i = 2; i <= segs.length && !found; i++) {
+      const tryRef = segs.slice(0, i).join('/');
+      try {
+        found = await api<Tree>(`/repos/${repo.owner}/${repo.name}/git/trees/${encodeURIComponent(tryRef)}?recursive=1`);
+        ref = tryRef;
+        subdir = segs.slice(i).join('/');
+      } catch {}
+    }
+    if (!found) throw e;
+    tree = found;
+  }
+
+  const prefix = subdir ? `${subdir}/` : '';
+  const skipped: string[] = [];
+  const blobs = tree.tree.filter((t) => t.type === 'blob' && (!prefix || t.path.startsWith(prefix)) && t.mode !== '160000');
+  if (!blobs.length) throw new Error(subdir ? `Nothing found under ${subdir}` : 'Repository is empty');
+  const wanted: typeof blobs = [];
+  let total = 0;
+  for (const b of blobs) {
+    const size = b.size || 0;
+    if (size > MAX_FILE) {
+      skipped.push(`${b.path} (too large)`);
+      continue;
+    }
+    if (total + size > MAX_TOTAL || wanted.length >= MAX_FILES) {
+      skipped.push(b.path);
+      continue;
+    }
+    total += size;
+    wanted.push(b);
+  }
+
+  const entries: TarEntry[] = [];
+  let readme: string | null = null;
+  let done = 0;
+  let bytes = 0;
+  const queue = [...wanted];
+  const worker = async () => {
+    while (queue.length) {
+      if (signal?.aborted) throw new Error('Cancelled');
+      const b = queue.shift()!;
+      const url = `${RAW}/${repo.owner}/${repo.name}/${encodeURIComponent(ref!).replace(/%2F/g, '/')}/${b.path.split('/').map(encodeURIComponent).join('/')}`;
+      try {
+        const r = await fetch(url, { signal });
+        if (!r.ok) throw new Error(String(r.status));
+        const data = new Uint8Array(await r.arrayBuffer());
+        const rel = prefix ? b.path.slice(prefix.length) : b.path;
+        entries.push({ path: rel, data, mode: b.mode === '100755' ? 0o755 : 0o644 });
+        bytes += data.length;
+        if (!readme && /^readme(\.md|\.markdown|\.txt)?$/i.test(rel)) readme = new TextDecoder().decode(data);
+      } catch {
+        skipped.push(b.path);
+      }
+      done++;
+      onProgress(`Downloading ${done}/${wanted.length} files`, done / wanted.length);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, wanted.length) }, worker));
+  entries.sort((a, b) => a.path.localeCompare(b.path));
+  if (tree.truncated) skipped.push('(GitHub truncated the file list for this very large repo)');
+  return { ref: ref!, entries, bytes, skipped, readme };
+}
