@@ -38,6 +38,8 @@ export class VMSession {
   readyAt = 0;
   boots = 0;
   fromSnapshot = false;
+  consoleTail = '';
+  private lineBuf = '';
   private listeners = new Set<Listener>();
   private loginOff: (() => void) | null = null;
   private quietTimer: ReturnType<typeof setTimeout> | null = null;
@@ -47,6 +49,7 @@ export class VMSession {
     this.spec = spec;
     this.name = spec.name;
     this.term = new TerminalBridge(termContainer);
+    this.term.onOutput((b) => this.trackConsole(b));
   }
 
   on(cb: Listener): () => void {
@@ -64,24 +67,29 @@ export class VMSession {
 
   start(initialState?: ArrayBuffer): void {
     this.fromSnapshot = !!initialState;
+    this.launch(initialState);
+  }
+
+  private launch(initialState?: ArrayBuffer): void {
     const emu = createEmulator(this.spec, initialState);
     this.emulator = emu;
     this.term.attach(emu);
     this.control = new ControlChannel(emu);
 
     emu.add_listener('download-progress', (e) => {
-      if (this.phase !== 'loading') return;
+      if (this.phase !== 'loading' || this.emulator !== emu) return;
       const name = e.file_name.split('/').pop() || 'image';
       this.progress = e.lengthComputable && e.total ? e.loaded / e.total : 0;
-      this.set('loading', `Downloading ${name}`);
+      const last = e.file_index === e.file_count - 1 && this.progress >= 1;
+      this.set('loading', last ? 'Starting emulator' : `Downloading ${name}`);
     });
     emu.add_listener('download-error', (e) => {
-      this.fail(`Could not download ${e.file_name.split('/').pop()}`);
+      if (this.emulator === emu) this.fail(`Could not download ${e.file_name.split('/').pop()}`);
     });
 
     let started = false;
     emu.add_listener('emulator-started', () => {
-      if (started) return;
+      if (started || this.emulator !== emu) return;
       started = true;
       this.progress = 1;
       if (initialState) {
@@ -93,15 +101,37 @@ export class VMSession {
     });
   }
 
-  restart(): void {
-    if (!this.emulator) return;
-    this.control?.failAll(new Error('VM restarted'));
+  async restart(): Promise<void> {
+    const old = this.emulator;
+    this.loginOff?.();
+    this.loginOff = null;
+    if (this.quietTimer) clearTimeout(this.quietTimer);
+    this.control?.dispose();
+    this.control = null;
+    this.emulator = null;
+    this.term.detach();
     this.term.unmute();
     this.term.reset();
     this.startedAt = performance.now();
     this.readyAt = 0;
-    this.emulator.restart();
-    this.beginBoot();
+    this.progress = 0;
+    this.fromSnapshot = false;
+    this.consoleTail = '';
+    this.lineBuf = '';
+    this.set('loading', 'Restarting');
+    if (old) await old.destroy().catch(() => {});
+    if (!this.disposed) this.launch();
+  }
+
+  private trackConsole(b: number): void {
+    if (this.phase === 'ready') return;
+    if (b === 10 || b === 13) {
+      const line = this.lineBuf.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/[\x00-\x1f\x7f]/g, '').trim();
+      if (line) this.consoleTail = line.slice(0, 160);
+      this.lineBuf = '';
+    } else if (this.lineBuf.length < 400) {
+      this.lineBuf += String.fromCharCode(b);
+    }
   }
 
   async saveState(): Promise<ArrayBuffer> {
@@ -217,7 +247,7 @@ export class VMSession {
   private async detectSharedFolder(): Promise<void> {
     if (!this.spec.image.ninep || !this.control) return;
     const r = await this.control.run("grep -q ' /mnt 9p ' /proc/mounts || mount -t 9p -o trans=virtio,version=9p2000.L host9p /mnt", 8000).catch(() => null);
-    this.control.useSharedFolder(r && r.code === 0 ? '/mnt' : null);
+    if (r && r.code === 0) await this.control.enableSharedFolder('/mnt');
   }
 
   private async waitForControl(): Promise<boolean> {
